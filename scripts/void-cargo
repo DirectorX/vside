@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+
+# Multi-architecture builds use Docker on the host, not Docker inside Distrobox.
+if [[ ${1:-} == xtask && ${2:-} == package-appimage ]]; then
+    args=("${@:3}")
+    arch=
+    for ((i = 0; i < ${#args[@]}; i++)); do
+        case ${args[i]} in
+            --arch) arch=${args[i+1]:-}; i=$((i + 1)) ;;
+            --output-dir) i=$((i + 1)) ;;
+        esac
+    done
+    if [[ $arch == both ]]; then
+        cd -- "$root"
+        exec "$root/scripts/package-appimage" "${args[@]}"
+    fi
+fi
+
+if ! command -v distrobox >/dev/null 2>&1; then
+    echo 'Distrobox is required to run this script.' >&2
+    exit 1
+fi
+
+boxes=$(distrobox list)
+if ! grep -qE '(^|[[:space:]])vside-void([[:space:]]|$)' <<< "$boxes"; then
+    echo "vside-void missing. Run: distrobox assemble create --file '$root/distrobox.ini'" >&2
+    exit 1
+fi
+
+if (($# == 0)); then
+    set -- build --locked
+fi
+
+# shellcheck disable=SC2016 # Positional parameters expand in the container shell.
+exec distrobox enter vside-void -- bash -lc '
+    set -euo pipefail
+    cd -- "$1"
+    shift
+    export PATH="$HOME/.cargo/bin:$PATH"
+    export CARGO_TARGET_DIR="$PWD/target/void"
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "Rust not installed in vside-void. Run: distrobox enter vside-void -- rustup-init -y --no-modify-path" >&2
+        exit 1
+    fi
+    if [[ ${1:-} == xtask && ${2:-} == package-appimage && -z ${LINUXDEPLOY:-} ]]; then
+        package_appimage=true
+        for arg in "${@:3}"; do
+            case "$arg" in
+                --appdir-only|--help|-h) package_appimage=false ;;
+            esac
+        done
+        if $package_appimage && ! command -v linuxdeploy >/dev/null 2>&1; then
+            arch=$(uname -m)
+            case "$arch" in
+                x86_64|aarch64) ;;
+                *) echo "Unsupported AppImage architecture: $arch" >&2; exit 1 ;;
+            esac
+            cache=${XDG_CACHE_HOME:-$HOME/.cache}/vside-appimage/linuxdeploy
+            mkdir -p -- "$cache"
+            cache=$(cd -- "$cache" && pwd)
+            export LINUXDEPLOY="$cache/linuxdeploy-$arch.AppImage"
+            if [[ ! -x $LINUXDEPLOY ]]; then
+                (
+                    tmp=$(mktemp "$cache/.linuxdeploy-$arch.XXXXXX")
+                    trap '\''rm -f -- "$tmp"'\'' EXIT
+                    curl -fL --retry 3 \
+                        "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage" \
+                        -o "$tmp"
+                    chmod +x "$tmp"
+                    mv -f -- "$tmp" "$LINUXDEPLOY"
+                )
+            fi
+        fi
+    fi
+    exec cargo "$@"
+' _ "$root" "$@"

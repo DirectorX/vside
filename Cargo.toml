@@ -1,0 +1,69 @@
+[package]
+name = "vside"
+version = "0.1.1"
+edition = "2024"
+default-run = "vside"
+
+[dependencies]
+anyhow = "1.0"
+async-channel = "2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Already in the image/GPUI dependency graph; direct access preserves snapshot
+# bit depth/color declarations and float samples without an RGBA8 intermediate.
+png = "0.18.1"
+tiff = { version = "0.11.3", default-features = false }
+serde_json = "1"
+lsp-types = "0.97"
+vapoursynth = "0.5.6"
+url = "2"
+gpui-kit = { version = "0.10.0", features = ["tree-sitter-python"] }
+tempfile = "3"
+# Parser API for diagnostics; Python grammar comes from GPUI Kit's registry.
+tree-sitter = "0.26.13"
+
+# Compile Metal shaders at runtime; no optional Xcode Metal Toolchain download required.
+[target.'cfg(target_os = "macos")'.dependencies]
+# Must match GPUI Kit's exact platform snapshot.
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders"] }
+objc2 = "0.6"
+block2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSWindow", "NSScreen", "NSView"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSDictionary", "NSString"] }
+
+raw-window-handle = "0.6"
+
+# Per-preview float Metal presentation; no global GPUI renderer changes.
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "MTLDevice", "MTLLibrary", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLCommandBuffer", "MTLCommandQueue", "MTLCommandEncoder", "MTLBuffer", "MTLResource", "MTLTexture", "MTLTypes", "MTLPixelFormat", "MTLBlitCommandEncoder", "MTLRenderPipeline", "MTLRenderPass", "MTLRenderCommandEncoder", "MTLDrawable"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+half = "2"
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+
+[dev-dependencies]
+# Trusted-fixture syntax oracle only; production uses our bounded reader.
+dolby_vision = "=3.4.0"
+gpui-kit = { version = "0.10.0", features = ["test-support"] }
+
+[profile.release]
+strip = true
+panic = 'abort'
+codegen-units = 1
+opt-level = 'z'
+lto = "fat"
+rpath = false
+
+# Frame conversion is throughput-sensitive; keep dependencies size-optimized.
+[profile.release.package.vside]
+opt-level = 3

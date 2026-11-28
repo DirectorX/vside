@@ -1,0 +1,7 @@
+/target
+/dist
+/result
+/result-*
+/vside.app/
+/PGUI.app/
+.DS_Store

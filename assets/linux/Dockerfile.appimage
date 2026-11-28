@@ -1,0 +1,33 @@
+FROM rust:1-bookworm
+
+ARG TARGETARCH
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl file patchelf pkg-config squashfs-tools \
+    build-essential cmake clang libclang-dev \
+    libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev \
+    libxcb-render0-dev libxcb-xinput-dev libxcb-cursor-dev \
+    libx11-dev libwayland-dev libvulkan-dev libegl1-mesa-dev \
+    libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libasound2-dev \
+    libssl-dev libudev-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN case "$TARGETARCH" in \
+        amd64) arch=x86_64 ;; \
+        arm64) arch=aarch64 ;; \
+        *) echo "Unsupported Docker architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fL --retry 3 \
+        "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${arch}.AppImage" \
+        -o /tmp/linuxdeploy.AppImage \
+    # Extract with SquashFS directly: static PIE AppImage runtimes can fail under emulation.
+    && for offset in $(grep -aob 'hsqs' /tmp/linuxdeploy.AppImage | cut -d: -f1); do \
+        if unsquashfs -q -o "$offset" -d /opt/linuxdeploy \
+            /tmp/linuxdeploy.AppImage >/dev/null 2>&1; then \
+            chmod -R a+rX /opt/linuxdeploy && rm /tmp/linuxdeploy.AppImage && exit 0; \
+        fi; \
+    done; echo 'Cannot extract linuxdeploy AppImage.' >&2; exit 1
+
+ENV APPIMAGE_EXTRACT_AND_RUN=1 \
+    LINUXDEPLOY=/opt/linuxdeploy/AppRun
+WORKDIR /src

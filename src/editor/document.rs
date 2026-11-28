@@ -1,0 +1,323 @@
+use anyhow::{Context, Result};
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub type DocumentId = u64;
+const DEFAULT_DISK_READ_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// Exact bytes, not timestamps: same-size edits and atomic replacements count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiskState {
+    Present(Arc<[u8]>),
+    Missing,
+    Unavailable(String),
+}
+
+impl DiskState {
+    pub fn read(path: &Path) -> Self {
+        Self::read_limited(path, DEFAULT_DISK_READ_LIMIT)
+    }
+
+    pub fn read_limit(&self) -> u64 {
+        match self {
+            Self::Present(bytes) => {
+                DEFAULT_DISK_READ_LIMIT.max((bytes.len() as u64).saturating_mul(2))
+            }
+            _ => DEFAULT_DISK_READ_LIMIT,
+        }
+    }
+
+    pub fn read_limited(path: &Path, limit: u64) -> Self {
+        let read = || -> std::io::Result<Self> {
+            let metadata = path.symlink_metadata()?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Ok(Self::Unavailable(
+                    "Path is not a regular file (possibly replaced by a symlink)".into(),
+                ));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Ok(Self::Unavailable(format!(
+                    "File exceeds safe monitoring read limit ({limit} bytes)"
+                )));
+            }
+            Ok(Self::Present(bytes.into()))
+        };
+        match read() {
+            Ok(state) => state,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(error) => Self::Unavailable(error.to_string()),
+        }
+    }
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Present(bytes) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        }
+    }
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Present(_) if self.text().is_none() => {
+                "File contains invalid UTF-8; editor copy retained"
+            }
+            Self::Present(_) => "File changed on disk",
+            Self::Missing => "File removed or moved; editor copy retained",
+            Self::Unavailable(_) => "Cannot read file safely; editor copy retained",
+        }
+    }
+}
+
+pub enum SaveOutcome {
+    Written,
+    Conflict(DiskState),
+}
+
+/// Identity and saved state are independent of tab order and editor focus.
+pub struct Document {
+    pub id: DocumentId,
+    pub path: Option<PathBuf>,
+    pub untitled: usize,
+    pub(crate) saved_source: String,
+    pub disk: Option<DiskState>,
+    pub revision: u64,
+    pub disk_unavailable: bool,
+}
+
+impl Document {
+    pub fn new(id: DocumentId, untitled: usize, path: Option<PathBuf>, source: String) -> Self {
+        let disk = path
+            .as_ref()
+            .map(|_| DiskState::Present(Arc::from(source.as_bytes())));
+        Self {
+            id,
+            path,
+            disk,
+            revision: 0,
+            disk_unavailable: false,
+            untitled,
+            saved_source: source,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("Untitled-{}.vpy", self.untitled))
+    }
+
+    pub fn dirty(&self, source: &str) -> bool {
+        self.disk_unavailable
+            || match &self.disk {
+                Some(DiskState::Present(bytes)) => source.as_bytes() != bytes.as_ref(),
+                Some(_) => true,
+                None => source != self.saved_source,
+            }
+    }
+
+    pub fn did_save(&mut self, path: PathBuf, source: String) {
+        self.path = Some(path);
+        self.disk = Some(DiskState::Present(Arc::from(source.as_bytes())));
+        self.saved_source = source;
+        self.disk_unavailable = false;
+        self.revision += 1;
+    }
+
+    pub fn accept_disk(&mut self, state: DiskState) {
+        self.disk = Some(state);
+        self.disk_unavailable = false;
+        self.revision += 1;
+    }
+}
+
+/// Save through a sibling temporary file so a failed write cannot truncate the
+/// existing document. Keep original permissions; persist replaces atomically.
+pub fn save_atomic(path: &Path, source: &str, expected: &DiskState) -> Result<SaveOutcome> {
+    let current = DiskState::read_limited(path, expected.read_limit());
+    if &current != expected || matches!(current, DiskState::Unavailable(_)) {
+        return Ok(SaveOutcome::Conflict(current));
+    }
+    let parent = path.parent().context("Document path has no parent")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(metadata) = path.metadata() {
+        anyhow::ensure!(!metadata.permissions().readonly(), "Document is read-only");
+        file.as_file().set_permissions(metadata.permissions())?;
+    }
+    file.write_all(source.as_bytes())?;
+    file.as_file().sync_all()?;
+    persist_checked(file, path, expected)
+}
+
+fn persist_checked(
+    file: tempfile::NamedTempFile,
+    path: &Path,
+    expected: &DiskState,
+) -> Result<SaveOutcome> {
+    if let Ok(metadata) = path.symlink_metadata()
+        && metadata.is_file()
+    {
+        anyhow::ensure!(!metadata.permissions().readonly(), "Document is read-only");
+        if file.as_file().metadata()?.permissions() != metadata.permissions() {
+            file.as_file().set_permissions(metadata.permissions())?;
+            file.as_file().sync_all()?;
+        }
+    }
+    // Check again after staging/fsync, immediately before the atomic rename.
+    // Portable filesystems do not provide a compare-and-swap rename; another
+    // uncooperative writer can still race this final check.
+    let current = DiskState::read_limited(path, expected.read_limit());
+    if &current != expected || matches!(current, DiskState::Unavailable(_)) {
+        return Ok(SaveOutcome::Conflict(current));
+    }
+    file.persist(path)
+        .map_err(|error| error.error)
+        .context("Could not replace document")?;
+    Ok(SaveOutcome::Written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_undo_and_save_baselines() {
+        let mut document = Document::new(7, 1, None, "original".into());
+        assert!(!document.dirty("original"));
+        assert!(document.dirty("edited"));
+        assert!(!document.dirty("original"));
+        document.did_save(PathBuf::from("/tmp/a.vpy"), "edited".into());
+        assert_eq!(document.name(), "a.vpy");
+        assert!(!document.dirty("edited"));
+        assert!(document.dirty("newer edits during save"));
+    }
+
+    #[test]
+    fn atomic_save_replaces_contents_and_leaves_no_temporary_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "old").unwrap();
+        let expected = DiskState::read(&path);
+        assert!(matches!(
+            save_atomic(&path, "new", &expected).unwrap(),
+            SaveOutcome::Written
+        ));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn checked_save_detects_same_size_edits_even_when_timestamp_is_preserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "old = 1").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let expected = DiskState::read(&path);
+        std::fs::write(&path, "new = 2").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert!(matches!(
+            save_atomic(&path, "mine = 3", &expected).unwrap(),
+            SaveOutcome::Conflict(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new = 2");
+        let accepted = DiskState::read(&path);
+        assert!(matches!(
+            save_atomic(&path, "mine = 3", &accepted).unwrap(),
+            SaveOutcome::Written
+        ));
+    }
+
+    #[test]
+    fn final_check_preserves_changes_after_temporary_file_was_staged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "old").unwrap();
+        let expected = DiskState::read(&path);
+        let mut staged = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        staged.write_all(b"mine").unwrap();
+        staged.as_file().sync_all().unwrap();
+        std::fs::write(&path, "external").unwrap();
+        assert!(matches!(
+            persist_checked(staged, &path, &expected).unwrap(),
+            SaveOutcome::Conflict(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_check_honors_readonly_permissions_changed_during_staging() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "old").unwrap();
+        let expected = DiskState::read(&path);
+        let mut staged = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        staged.write_all(b"mine").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(persist_checked(staged, &path, &expected).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
+    }
+
+    #[test]
+    fn missing_files_require_acknowledgment_before_recreation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "old").unwrap();
+        let expected = DiskState::read(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            save_atomic(&path, "mine", &expected).unwrap(),
+            SaveOutcome::Conflict(DiskState::Missing)
+        ));
+        assert!(!path.exists());
+        assert!(matches!(
+            save_atomic(&path, "mine", &DiskState::Missing).unwrap(),
+            SaveOutcome::Written
+        ));
+        let mut doc = Document::new(1, 1, Some(path), "mine".into());
+        doc.accept_disk(DiskState::Missing);
+        assert!(doc.dirty("mine"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_save_never_follows_a_replacement_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        let other = directory.path().join("other.vpy");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let expected = DiskState::read(&path);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(matches!(
+            save_atomic(&path, "mine", &expected).unwrap(),
+            SaveOutcome::Conflict(DiskState::Unavailable(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+        assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn failed_save_keeps_original_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing").join("a.vpy");
+        assert!(save_atomic(&path, "new", &DiskState::Missing).is_err());
+        let document = Document::new(1, 1, None, "old".into());
+        assert!(document.dirty("new"));
+        assert!(document.path.is_none());
+    }
+}

@@ -1,0 +1,61 @@
+name: Release macOS DMG
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-macos-${{ github.event.release.id }}
+  cancel-in-progress: false
+
+jobs:
+  build-dmg:
+    name: Build and upload universal DMG
+    # Icon Composer's asset runtime needs a compatible host macOS.
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Select Xcode 26.6
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: '26.6'
+
+      - name: Install Rust and both macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          key: release-macos26-xcode26.6-universal
+
+      - name: Build universal app and DMG
+        run: cargo xtask package-macos --layout plain
+
+      - name: Verify installer checksum
+        working-directory: dist
+        run: shasum -a 256 -c ./*.dmg.sha256.txt
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/*.dmg dist/*.dmg.sha256.txt --clobber

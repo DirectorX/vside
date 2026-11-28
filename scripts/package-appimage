@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+output=${OUTPUT_DIR:-"$root/dist"}
+architectures=()
+options=()
+while (($#)); do
+    case $1 in
+        --arch)
+            (($# >= 2)) || { echo '--arch requires x86_64, aarch64, or both' >&2; exit 2; }
+            case $2 in
+                x86_64|aarch64) architectures+=("$2") ;;
+                both) architectures=(x86_64 aarch64) ;;
+                *) echo "Unsupported architecture: $2" >&2; exit 2 ;;
+            esac
+            shift 2 ;;
+        --output-dir)
+            (($# >= 2)) || { echo '--output-dir requires a path' >&2; exit 2; }
+            output=$2
+            shift 2 ;;
+        --native) shift ;;
+        --appdir-only|--skip-build) options+=("$1"); shift ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+if ((${#architectures[@]} == 0)); then
+    architectures=(x86_64 aarch64)
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo 'Docker is required for containerized AppImage builds. For a native build, omit --arch both.' >&2
+    exit 1
+fi
+mkdir -p -- "$output"
+output=$(cd -- "$output" && pwd)
+cache=${APPIMAGE_CACHE_DIR:-"${XDG_CACHE_HOME:-$HOME/.cache}/vside-appimage"}
+mkdir -p "$cache"
+cache=$(cd -- "$cache" && pwd)
+
+for arch in "${architectures[@]}"; do
+    case $arch in
+        x86_64) platform=linux/amd64 ;;
+        aarch64) platform=linux/arm64 ;;
+    esac
+    image="vside-appimage-builder:$arch"
+    docker build --platform "$platform" \
+        -f "$root/assets/linux/Dockerfile.appimage" -t "$image" "$root/assets/linux"
+    mkdir -p "$cache/$arch/cargo" "$cache/$arch/target"
+    docker run --rm --init --platform "$platform" \
+        --user "$(id -u):$(id -g)" \
+        --mount "type=bind,src=$root,dst=/src,readonly" \
+        --mount "type=bind,src=$output,dst=/output" \
+        --mount "type=bind,src=$cache/$arch,dst=/cache" \
+        -e HOME=/tmp -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/target \
+        -e OUTPUT_DIR=/output \
+        "$image" cargo xtask package-appimage --arch "$arch" ${options[@]+"${options[@]}"}
+done

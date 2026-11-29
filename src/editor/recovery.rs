@@ -46,10 +46,20 @@ impl Global for StartupIssue {}
 
 pub struct Store {
     directory: PathBuf,
-    _lease: File,
+    lease: File,
     generation: AtomicU64,
     publisher: Mutex<()>,
     pub startup_warning: Option<String>,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A concurrently spawned child can retain this open file description
+        // until exec. Closing only our FD would leave its flock held in the child.
+        if let Err(error) = self.lease.unlock() {
+            eprintln!("Could not release session storage lock: {error}");
+        }
+    }
 }
 
 impl Store {
@@ -84,7 +94,7 @@ impl Store {
             .context("Session storage is already in use by another vside process")?;
         let mut store = Self {
             directory,
-            _lease: lease,
+            lease,
             generation: AtomicU64::new(0),
             publisher: Mutex::new(()),
             startup_warning: None,

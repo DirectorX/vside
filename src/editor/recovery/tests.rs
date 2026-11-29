@@ -39,6 +39,23 @@ fn lock_excludes_other_instances_and_releases_on_drop() {
     assert!(Store::open(directory.path().into()).is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn lease_releases_even_when_an_inherited_handle_stays_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = Store::open(directory.path().into()).unwrap();
+    // flock belongs to the open file description. A duplicate models the FD
+    // retained by a concurrently forked child before close-on-exec takes effect.
+    let inherited = store.lease.try_clone().unwrap();
+    assert!(Store::open(directory.path().into()).is_err());
+    drop(store);
+    let (replacement, _) = Store::open(directory.path().into()).unwrap();
+    drop(inherited);
+    assert!(Store::open(directory.path().into()).is_err());
+    drop(replacement);
+    assert!(Store::open(directory.path().into()).is_ok());
+}
+
 #[test]
 fn older_tasks_cannot_resurrect_a_closed_session() {
     let directory = tempfile::tempdir().unwrap();

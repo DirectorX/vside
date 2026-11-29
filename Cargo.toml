@@ -14,6 +14,7 @@ png = "0.18.1"
 tiff = { version = "0.11.3", default-features = false }
 serde_json = "1"
 lsp-types = "0.97"
+libc = "0.2"
 vapoursynth = "0.5.6"
 url = "2"
 gpui-kit = { version = "0.10.0", features = ["tree-sitter-python"] }

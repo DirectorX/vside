@@ -190,14 +190,14 @@ fn mmr_runs_before_residual_and_color_without_reusing_mapped_luma() {
             else {
                 panic!()
             };
-            for i in 0..6 {
+            for (i, &sample) in actual[p].iter().enumerate() {
                 let signal = [
                     aligned_luma(&source, i % 3, i / 3),
                     source.planes[1][i],
                     source.planes[2][i],
                 ];
                 let predicted = reference(&map, *constant, coefficients, signal);
-                assert_eq!(actual[p][i], combine(predicted, 0));
+                assert_eq!(sample, combine(predicted, 0));
             }
         }
         let mut changed = map.clone();

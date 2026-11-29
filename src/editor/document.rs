@@ -8,6 +8,37 @@ use std::{
 pub type DocumentId = u64;
 const DEFAULT_DISK_READ_LIMIT: u64 = 32 * 1024 * 1024;
 
+/// Called on a background worker. Bound allocation and reject pipes/devices,
+/// including a leaf replaced between the path check and opening it.
+pub fn read_source(path: &Path) -> Result<String> {
+    anyhow::ensure!(
+        path.symlink_metadata()?.is_file(),
+        "Path is not a regular file"
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "Path is not a regular file");
+    anyhow::ensure!(
+        metadata.len() <= DEFAULT_DISK_READ_LIMIT,
+        "Script exceeds 32 MiB limit"
+    );
+    let mut bytes = Vec::new();
+    file.take(DEFAULT_DISK_READ_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= DEFAULT_DISK_READ_LIMIT,
+        "Script exceeds 32 MiB limit"
+    );
+    String::from_utf8(bytes).context("Script contains invalid UTF-8")
+}
+
 /// Exact bytes, not timestamps: same-size edits and atomic replacements count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiskState {
@@ -185,6 +216,53 @@ fn persist_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_reads_are_bounded_utf8_regular_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "π = 3\n").unwrap();
+        assert_eq!(read_source(&path).unwrap(), "π = 3\n");
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(
+            read_source(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8")
+        );
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(DEFAULT_DISK_READ_LIMIT + 1).unwrap();
+        assert!(
+            read_source(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("32 MiB")
+        );
+        assert!(read_source(directory.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_reads_reject_pipes_and_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let pipe = directory.path().join("pipe.vpy");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            read_source(&pipe)
+                .unwrap_err()
+                .to_string()
+                .contains("regular file")
+        );
+        let link = directory.path().join("link.vpy");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        assert!(read_source(&link).is_err());
+    }
 
     #[test]
     fn edit_undo_and_save_baselines() {

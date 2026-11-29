@@ -82,25 +82,62 @@ impl Workspace {
         if snapshot.tabs.is_empty() {
             return;
         }
+        if snapshot.tabs.iter().all(|tab| tab.source.is_some()) {
+            let (active, tabs) = load_session(snapshot);
+            self.install_session(active, tabs, window, cx);
+            return;
+        }
+        self.restoring = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_session(snapshot) });
+        cx.spawn_in(window, async move |this, cx| {
+            let (active, tabs) = task.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.install_session(active, tabs, window, cx);
+                this.restoring = false;
+                this.start_open(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_session(
+        &mut self,
+        requested_active: usize,
+        tabs: Vec<(Tab, anyhow::Result<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A user can type or create tabs while the disk read is pending. Never
+        // replace that work with the restored session.
+        if self.buffers.len() == 1
+            && self.buffers[0].initial_placeholder
+            && self.buffers[0].document.path.is_none()
+            && self.buffers[0].preview.is_none()
+            && !self.dirty(0, cx)
+            && self.saving.is_empty()
+        {
+            self.buffers.clear();
+            self.active = 0;
+            self.untitled = 0;
+        }
         // Do not scan partially reconstructed documents with temporary baselines.
         self.disk_scanning = true;
-        self.buffers.clear();
-        self.active = 0;
-        self.next_id = 1;
-        self.untitled = 0;
-        let mut active = 0;
+        let mut active = self.active;
         let mut failures = Vec::new();
-        for (index, tab) in snapshot.tabs.into_iter().enumerate() {
+        for (index, (tab, source)) in tabs.into_iter().enumerate() {
             let reference = tab.source.is_none();
-            let source = match tab.source {
-                Some(source) => source,
-                None => match std::fs::read_to_string(tab.path.as_ref().unwrap()) {
-                    Ok(source) => source,
-                    Err(error) => {
-                        failures.push(format!("{}: {error}", tab.path.as_ref().unwrap().display()));
-                        continue;
-                    }
-                },
+            let source = match source {
+                Ok(source) => source,
+                Err(error) => {
+                    failures.push(format!(
+                        "{}: {error:#}",
+                        tab.path.as_ref().unwrap().display()
+                    ));
+                    continue;
+                }
             };
             self.add_buffer(tab.path, source.clone(), window, cx);
             let buffer = self.buffers.last_mut().unwrap();
@@ -128,7 +165,7 @@ impl Workspace {
                 );
                 editor.set_scroll_offset(point(px(tab.scroll[0]), px(tab.scroll[1])), cx);
             });
-            if index <= snapshot.active {
+            if index <= requested_active {
                 active = self.buffers.len() - 1;
             }
         }
@@ -160,7 +197,12 @@ impl Workspace {
     }
 
     fn checkpoint_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recovery_busy || self.recovery_finishing || self.closing.is_some() {
+        if self.recovery_busy
+            || self.recovery_finishing
+            || self.closing.is_some()
+            || self.restoring
+            || self.opening
+        {
             return;
         }
         let Some(store) = self.recovery_store.clone() else {
@@ -237,7 +279,9 @@ impl Workspace {
                     Ok(())
                         if this.session_snapshot(cx) != live
                             || !this.saving.is_empty()
-                            || !this.reloading.is_empty() =>
+                            || !this.reloading.is_empty()
+                            || this.opening
+                            || this.restoring =>
                     {
                         // Typing while the durable close checkpoint was being
                         // written must run through Save/Cancel/Discard again.
@@ -254,6 +298,26 @@ impl Workspace {
         .detach();
         true
     }
+}
+
+// Only reference tabs touch disk; crash snapshots already contain their text.
+fn load_session(snapshot: Snapshot) -> (usize, Vec<(Tab, anyhow::Result<String>)>) {
+    let tabs = snapshot
+        .tabs
+        .into_iter()
+        .map(|tab| {
+            let source = match &tab.source {
+                Some(source) => Ok(source.clone()),
+                None => tab
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("Session reference has no path"))
+                    .and_then(document::read_source),
+            };
+            (tab, source)
+        })
+        .collect();
+    (snapshot.active, tabs)
 }
 
 #[cfg(test)]

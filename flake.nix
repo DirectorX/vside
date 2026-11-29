@@ -47,7 +47,7 @@
                 (lib.fileset.fileFilter (file: file.name != ".DS_Store") ./assets)
               ];
             };
-            cargoHash = "sha256-GJD8rvy88REF714Fx84dLUPhhsz2TRa6QSYnH4VfmGc=";
+            cargoHash = "sha256-dKJpx7/J7u7VRgPZss51+HQfYJGFoJXxq/pRWwkfHKM=";
             nativeBuildInputs = with pkgs; [
               pkg-config
               cmake

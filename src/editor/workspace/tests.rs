@@ -15,6 +15,74 @@ fn workspace(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Workspace>) {
     })
 }
 
+fn open_files(
+    handle: AnyWindowHandle,
+    view: &Entity<Workspace>,
+    paths: Vec<std::path::PathBuf>,
+    cx: &mut TestAppContext,
+) {
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| this.open_paths(paths, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn background_opens_preserve_typing_and_request_order(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first.vpy");
+    let second = directory.path().join("second.vpy");
+    std::fs::write(&first, "first = 1").unwrap();
+    std::fs::write(&second, "second = 2").unwrap();
+    let (handle, view) = workspace(cx);
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.open_paths(vec![first], window, cx);
+                this.open_paths(vec![second], window, cx);
+                assert!(this.opening);
+                assert_eq!(this.source(0, cx), super::STARTER);
+                this.buffers[0]
+                    .editor
+                    .update(cx, |editor, cx| editor.set_value("keep = 3", window, cx));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert!(!this.opening);
+        assert_eq!(this.buffers.len(), 3);
+        assert_eq!(this.source(0, cx), "keep = 3");
+        assert_eq!(this.source(1, cx), "first = 1");
+        assert_eq!(this.source(2, cx), "second = 2");
+    });
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn opening_a_pipe_reports_error_without_replacing_starter(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pipe.vpy");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (handle, view) = workspace(cx);
+    open_files(handle, &view, vec![path], cx);
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert!(!this.opening);
+        assert_eq!(this.source(0, cx), super::STARTER);
+        assert!(this.error.as_ref().unwrap().contains("regular file"));
+    });
+}
+
 #[gpui_kit::test]
 fn existing_file_uses_detected_indent_and_status_menu_changes_only_that_tab(
     cx: &mut TestAppContext,
@@ -341,10 +409,10 @@ fn reopen_closed_tab_restores_order_and_cursor_but_not_discarded_text(cx: &mut T
     let second = second.canonicalize().unwrap();
     let (handle, view) = workspace(cx);
     cx.update(crate::app_menus::bind_keys);
+    open_files(handle, &view, vec![first.clone(), second.clone()], cx);
     handle
         .update(cx, |_, window, cx| {
             view.update(cx, |this, cx| {
-                this.open_paths(vec![first.clone(), second.clone()], window, cx);
                 let id = this.buffers[0].document.id;
                 this.buffers[0].editor.update(cx, |editor, cx| {
                     editor.replace_all("one = 9\nunsaved = 99\n", window, cx);
@@ -372,6 +440,7 @@ fn reopen_closed_tab_restores_order_and_cursor_but_not_discarded_text(cx: &mut T
             );
         })
         .unwrap();
+    cx.run_until_parked();
     cx.update(|cx| {
         let this = view.read(cx);
         assert_eq!(this.buffers.len(), 2);
@@ -1078,21 +1147,22 @@ fn direct_file_open_replaces_starter_only_after_successful_read(cx: &mut TestApp
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("script.vpy");
     let (handle, view) = workspace(cx);
-    handle
-        .update(cx, |_, window, cx| {
-            view.update(cx, |this, cx| {
-                this.open_paths(vec![path.clone()], window, cx);
-                assert_eq!(this.buffers.len(), 1);
-                assert!(this.buffers[0].initial_placeholder);
-                assert_eq!(this.source(0, cx), super::STARTER);
-                std::fs::write(&path, "opened = 1").unwrap();
-                this.open_paths(vec![path], window, cx);
-                assert_eq!(this.buffers.len(), 1);
-                assert_eq!(this.source(0, cx), "opened = 1");
-                assert_eq!(this.untitled, 0);
-            })
-        })
-        .unwrap();
+    open_files(handle, &view, vec![path.clone()], cx);
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.buffers.len(), 1);
+        assert!(this.buffers[0].initial_placeholder);
+        assert_eq!(this.source(0, cx), super::STARTER);
+        assert!(this.error.is_some());
+    });
+    std::fs::write(&path, "opened = 1").unwrap();
+    open_files(handle, &view, vec![path], cx);
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.buffers.len(), 1);
+        assert_eq!(this.source(0, cx), "opened = 1");
+        assert_eq!(this.untitled, 0);
+    });
 }
 
 #[gpui_kit::test]
@@ -1145,13 +1215,16 @@ fn opening_file_keeps_starter_when_save_pending_or_additional_tab_was_requested(
                         this.close_document(&crate::app_menus::CloseDocument, window, cx);
                     }
                     this.open_paths(vec![path.clone()], window, cx);
-                    assert_eq!(this.buffers.len(), 2);
-                    assert_eq!(this.source(0, cx), super::STARTER);
-                    assert_eq!(this.source(1, cx), "opened = 1");
-                    this.saving.clear();
                 })
             })
             .unwrap();
+        cx.run_until_parked();
+        view.update(cx, |this, cx| {
+            assert_eq!(this.buffers.len(), 2);
+            assert_eq!(this.source(0, cx), super::STARTER);
+            assert_eq!(this.source(1, cx), "opened = 1");
+            this.saving.clear();
+        });
     }
 }
 
@@ -1180,11 +1253,15 @@ fn edited_then_undone_starter_is_not_discarded_on_open(cx: &mut TestAppContext) 
                 assert_eq!(this.source(0, cx), super::STARTER);
                 assert!(!this.buffers[0].initial_placeholder);
                 this.open_paths(vec![path], window, cx);
-                assert_eq!(this.buffers.len(), 2);
-                assert_eq!(this.source(0, cx), super::STARTER);
             })
         })
         .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.buffers.len(), 2);
+        assert_eq!(this.source(0, cx), super::STARTER);
+    });
 }
 
 #[gpui_kit::test]
@@ -1489,23 +1566,27 @@ fn duplicate_open_activates_existing_tab_without_losing_unsaved_changes(cx: &mut
     let path = directory.path().join("script.vpy");
     std::fs::write(&path, "original = 1").unwrap();
     let (handle, workspace) = workspace(cx);
+    open_files(handle, &workspace, vec![path.clone()], cx);
+    let id = cx.update(|cx| workspace.read(cx).current_id());
     handle
         .update(cx, |_, window, cx| {
             workspace.update(cx, |this, cx| {
-                this.open_paths(vec![path.clone()], window, cx);
-                let count = this.buffers.len();
-                let id = this.current_id();
                 this.buffers[this.active]
                     .editor
                     .update(cx, |editor, cx| editor.set_value("edited = 2", window, cx));
                 this.new_document(&NewDocument, window, cx);
+                std::fs::write(&path, [0xff]).unwrap();
                 this.open_paths(vec![path], window, cx);
-                assert_eq!(this.buffers.len(), count + 1);
-                assert_eq!(this.current_id(), id);
-                assert_eq!(this.source(this.active, cx), "edited = 2");
             })
         })
         .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let this = workspace.read(cx);
+        assert_eq!(this.buffers.len(), 2);
+        assert_eq!(this.current_id(), id);
+        assert_eq!(this.source(this.active, cx), "edited = 2");
+    });
 }
 
 #[gpui_kit::test]
@@ -1558,12 +1639,16 @@ fn save_all_fixture(
     std::fs::write(&last, "last = 1\n").unwrap();
     let (handle, view) = workspace(cx);
     cx.update(crate::app_menus::bind_keys);
+    open_files(handle, &view, vec![first], cx);
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| this.new_document(&NewDocument, window, cx));
+        })
+        .unwrap();
+    open_files(handle, &view, vec![last], cx);
     handle
         .update(cx, |_, window, cx| {
             view.update(cx, |this, cx| {
-                this.open_paths(vec![first], window, cx);
-                this.new_document(&NewDocument, window, cx);
-                this.open_paths(vec![last], window, cx);
                 this.new_document(&NewDocument, window, cx);
                 for (index, source) in ["first = 2\n", "new = 2\n", "last = 2\n"]
                     .into_iter()

@@ -42,6 +42,99 @@ fn session(directory: &std::path::Path) -> serde_json::Value {
 }
 
 #[gpui_kit::test]
+fn reference_restore_keeps_edits_made_while_reading_disk(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.vpy");
+    std::fs::write(&path, "restored = 1").unwrap();
+    let mut reference = tab("");
+    reference.path = Some(path);
+    reference.source = None;
+    let (store, _) = Store::open(directory.path().join("recovery")).unwrap();
+    let (handle, view) = cx.update(|cx| {
+        init(cx);
+        cx.set_global(Recovery {
+            store,
+            pending: Some(Snapshot {
+                active: 0,
+                tabs: vec![reference],
+            }),
+        });
+        open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| Workspace::new(window, cx))
+        })
+        .unwrap()
+    });
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                assert!(this.restoring);
+                this.checkpoint_session(window, cx);
+                assert!(
+                    !this.recovery_busy,
+                    "do not overwrite recovery while references are pending"
+                );
+                this.buffers[0]
+                    .editor
+                    .update(cx, |editor, cx| editor.set_value("keep = 2", window, cx));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert!(!this.restoring);
+        assert_eq!(this.buffers.len(), 2);
+        assert_eq!(this.source(0, cx), "keep = 2");
+        assert_eq!(this.source(1, cx), "restored = 1");
+    });
+}
+
+#[gpui_kit::test]
+fn durable_close_waits_for_a_new_background_open(cx: &mut TestAppContext) {
+    let (directory, handle, view) = setup(cx, None);
+    let path = directory.path().join("opened.vpy");
+    std::fs::write(&path, "opened = 1").unwrap();
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.request_close(CloseGoal::Window, window, cx);
+                assert!(this.recovery_finishing);
+                this.open_paths(vec![path], window, cx);
+                assert!(this.opening);
+                this.advance_close(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+    assert_eq!(
+        session(directory.path())["tabs"].as_array().unwrap().len(),
+        0
+    );
+}
+
+#[gpui_kit::test]
+fn reference_restore_rejects_oversized_files(cx: &mut TestAppContext) {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(32 * 1024 * 1024 + 1).unwrap();
+    let mut reference = tab("");
+    reference.path = Some(file.path().canonicalize().unwrap());
+    reference.source = None;
+    let (_directory, _handle, view) = setup(
+        cx,
+        Some(Snapshot {
+            active: 0,
+            tabs: vec![reference],
+        }),
+    );
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.source(0, cx), STARTER);
+        assert!(this.error.as_ref().unwrap().contains("32 MiB"));
+    });
+}
+
+#[gpui_kit::test]
 fn crash_restore_keeps_unsaved_source_identity_selection_and_dirty_state(cx: &mut TestAppContext) {
     let mut restored = tab("π = 3\n");
     restored.selection = 0..2;

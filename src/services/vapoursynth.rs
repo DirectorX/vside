@@ -5,19 +5,20 @@ use crate::video::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod bootstrap_tests;
 mod color;
 mod enhancement;
 #[cfg(test)]
 mod override_tests;
 use async_channel::{Receiver, Sender};
 use std::{
-    io::Write,
     path::PathBuf,
     sync::{Mutex, mpsc},
 };
 use vapoursynth::prelude::*;
 
-// VSScript's working-directory option changes process state during evaluation.
+// The snapshot bootstrap temporarily changes process CWD during evaluation.
 // Serialize evaluation across preview windows; all app file paths are absolute.
 static EVALUATION: Mutex<()> = Mutex::new(());
 
@@ -572,6 +573,40 @@ fn locate_script_error(
     }
 }
 
+fn snapshot_bootstrap(snapshot: &ScriptSnapshot) -> Result<String> {
+    let directory = snapshot
+        .path
+        .parent()
+        .context("Script needs an absolute path")?;
+    ensure!(directory.is_absolute(), "Script directory must be absolute");
+    let directory = serde_json::to_string(&directory.to_string_lossy())?;
+    let filename = serde_json::to_string(&snapshot.path.to_string_lossy())?;
+    let source = serde_json::to_string(&snapshot.source)?;
+    // Locals survive scripts rebinding globals. Always restore process CWD,
+    // even after Python exceptions, and remove only our own sys.path entry.
+    Ok(format!(
+        r#"def __vside_evaluate_snapshot():
+    import os
+    import sys
+    previous = os.getcwd()
+    path_entry = {directory}
+    globals().pop('__vside_evaluate_snapshot', None)
+    try:
+        os.chdir(path_entry)
+        sys.path.insert(0, path_entry)
+        globals()['__file__'] = {filename}
+        exec(compile({source}, {filename}, 'exec'), globals())
+    finally:
+        os.chdir(previous)
+        for index, entry in enumerate(sys.path):
+            if entry is path_entry:
+                del sys.path[index]
+                break
+__vside_evaluate_snapshot()
+"#
+    ))
+}
+
 fn evaluate(
     snapshot: &ScriptSnapshot,
     cancelled: impl FnOnce() -> bool,
@@ -583,29 +618,12 @@ fn evaluate(
     let api = API::get().ok_or_else(|| anyhow!(
         "VapourSynth/VSScript API 4 unavailable for {}. Install a matching VapourSynth runtime and Python module, or set VSSCRIPT_PATH to its shared library. Restart vside after changing the runtime. Current VSSCRIPT_PATH: {}", std::env::consts::ARCH, std::env::var_os("VSSCRIPT_PATH").map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| "not set".into())
     ))?;
-    let directory = snapshot
-        .path
-        .parent()
-        .context("Script needs an absolute path")?;
-    ensure!(directory.is_absolute(), "Script directory must be absolute");
-    // Evaluate a buffer snapshot without overwriting the user's script. The
-    // bootstrap retains its real filename in Python tracebacks and __file__.
-    let mut script = tempfile::Builder::new()
-        .prefix(".vside-")
-        .suffix(".vpy")
-        .tempfile_in(directory)
-        .context("Script directory must be writable for snapshot evaluation")?;
-    let filename = serde_json::to_string(&snapshot.path.to_string_lossy())?;
-    let source = serde_json::to_string(&snapshot.source)?;
-    write!(
-        script,
-        "__file__ = {filename}\nexec(compile({source}, __file__, 'exec'), globals())\n"
-    )?;
-    script.flush()?;
-    let mut environment =
-        Environment::from_file(script.path(), EvalFlags::SetWorkingDir).map_err(|error| {
-            locate_script_error(error.into(), "Script evaluation failed", Some(snapshot))
-        })?;
+    // No staging file in the source directory: readable, read-only scripts
+    // support preview too. The bootstrap keeps filename/CWD/import semantics.
+    let bootstrap = snapshot_bootstrap(snapshot)?;
+    let mut environment = Environment::from_script(&bootstrap).map_err(|error| {
+        locate_script_error(error.into(), "Script evaluation failed", Some(snapshot))
+    })?;
     // Enumerate registered video outputs, including sparse/high output indices.
     environment.eval_script("import vapoursynth as __vside_vs\n__vside_indices = ','.join(str(i) for i, o in __vside_vs.get_outputs().items() if hasattr(o, 'clip') and isinstance(o.clip, __vside_vs.VideoNode))")?;
     let mut variables = OwnedMap::new(api);

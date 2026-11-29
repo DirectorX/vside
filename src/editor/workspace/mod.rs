@@ -37,6 +37,7 @@ mod external;
 mod indentation;
 mod line_edits;
 mod navigation;
+mod opening;
 mod preview;
 mod recovery;
 mod snippets;
@@ -154,6 +155,9 @@ pub struct Workspace {
     error: Option<String>,
     focus: FocusHandle,
     disk_scanning: bool,
+    open_queue: VecDeque<opening::Request>,
+    opening: bool,
+    restoring: bool,
     reloading: HashSet<DocumentId>,
     _disk_poll: Option<Task<()>>,
     _disk_activation: Option<Subscription>,
@@ -187,6 +191,9 @@ impl Workspace {
             error: None,
             focus: cx.focus_handle(),
             disk_scanning: false,
+            open_queue: VecDeque::new(),
+            opening: false,
+            restoring: false,
             reloading: HashSet::new(),
             _disk_poll: None,
             _disk_activation: None,
@@ -216,6 +223,8 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| {
                 if !this.has_changes(cx)
+                    && !this.opening
+                    && !this.restoring
                     && this.saving.is_empty()
                     && this.reloading.is_empty()
                     && this.recovery_store.is_none()
@@ -543,30 +552,9 @@ impl Workspace {
 
     pub fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         for path in paths {
-            let path = if path.is_absolute() {
-                path
-            } else {
-                self.directory.join(path)
-            };
-            match std::fs::canonicalize(&path) {
-                Ok(path) => {
-                    if let Some(index) = self.buffers.iter().position(|buffer| {
-                        buffer.document.path.as_ref() == Some(&path)
-                            || self.save_paths.get(&buffer.document.id) == Some(&path)
-                    }) {
-                        self.activate(index, window, cx);
-                        crate::recent::record(&path, cx);
-                        continue;
-                    }
-                    match std::fs::read_to_string(&path) {
-                        Ok(source) => self.open_loaded_script(path, source, window, cx),
-                        Err(error) => self.error = Some(format!("{}: {error}", path.display())),
-                    }
-                }
-                Err(error) => self.error = Some(format!("{}: {error}", path.display())),
-            }
+            self.queue_open(path, None);
         }
-        cx.notify();
+        self.start_open(window, cx);
     }
 
     pub(crate) fn open_loaded_script(
@@ -800,7 +788,7 @@ impl Workspace {
     }
 
     fn advance_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recovery_finishing {
+        if self.recovery_finishing || self.opening || self.restoring {
             return;
         }
         if !self.saving.is_empty() || !self.reloading.is_empty() {

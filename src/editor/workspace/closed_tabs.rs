@@ -4,7 +4,7 @@ use gpui_kit::base::input::Position;
 
 const LIMIT: usize = 32;
 
-struct ClosedTab {
+pub(super) struct ClosedTab {
     path: PathBuf,
     position: Position,
     index: usize,
@@ -59,10 +59,11 @@ impl Workspace {
             self.activate(index, window, cx);
             return;
         }
-        self.open_paths(vec![tab.path.clone()], window, cx);
-        if self.buffers[self.active].document.path.as_ref() != Some(&tab.path) {
-            return;
-        }
+        self.queue_open(tab.path.clone(), Some(tab));
+        self.start_open(window, cx);
+    }
+
+    pub(super) fn restore_closed_tab(&mut self, tab: ClosedTab, cx: &mut Context<Self>) {
         let id = self.current_id();
         self.move_tab(id, tab.index, cx);
         self.tab_scroll.scroll_to_item(self.active);

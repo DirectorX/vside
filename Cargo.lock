@@ -7657,6 +7657,7 @@ dependencies = [
  "gpui-pre-platform",
  "half",
  "image",
+ "libc",
  "lsp-types",
  "naga",
  "objc2 0.6.5",

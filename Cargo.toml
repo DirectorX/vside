@@ -17,15 +17,16 @@ lsp-types = "0.97"
 libc = "0.2"
 vapoursynth = "0.5.6"
 url = "2"
-gpui-kit = { version = "0.10.0", features = ["tree-sitter-python"] }
+gpui-kit = { version = "0.11.0", features = ["tree-sitter-python"] }
 tempfile = "3"
-# Parser API for diagnostics; Python grammar comes from GPUI Kit's registry.
+# Match GPUI Kit's parser API/native library; Python grammar comes from its registry.
+# tree-sitter 0.27 cannot coexist with Kit's 0.26 (both link the same native library).
 tree-sitter = "0.26.13"
 
 # Compile Metal shaders at runtime; no optional Xcode Metal Toolchain download required.
 [target.'cfg(target_os = "macos")'.dependencies]
 # Must match GPUI Kit's exact platform snapshot.
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders"] }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["runtime_shaders"] }
 objc2 = "0.6"
 block2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSWindow", "NSScreen", "NSView"] }
@@ -41,11 +42,12 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
-pollster = "0.4"
+pollster = "1.0.3"
 raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# GPUI Kit's backend graph currently requires wgpu 30.0.1.
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -55,7 +57,7 @@ naga = { version = "30.0.2", features = ["wgsl-in"] }
 [dev-dependencies]
 # Trusted-fixture syntax oracle only; production uses our bounded reader.
 dolby_vision = "=3.4.0"
-gpui-kit = { version = "0.10.0", features = ["test-support"] }
+gpui-kit = { version = "0.11.0", features = ["test-support"] }
 
 [profile.release]
 strip = true

@@ -33,7 +33,9 @@ impl Workspace {
             .chain(self.save_paths.values().cloned())
             .collect();
         let task = cx.background_executor().spawn(async move {
-            let path = path.canonicalize()?;
+            let resolved = path.canonicalize()?;
+            let alias = document::opened_alias(&path, &resolved);
+            let path = resolved;
             // Activating an existing buffer must not depend on its disk contents
             // still being readable or valid UTF-8.
             let source = if known.contains(&path) {
@@ -41,28 +43,29 @@ impl Workspace {
             } else {
                 Some(document::read_source(&path)?)
             };
-            anyhow::Ok((path, source))
+            anyhow::Ok((path, alias, source))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.opening = false;
                 match result {
-                    Ok((path, source)) => {
+                    Ok((path, alias, source)) => {
                         if let Some(index) = this.buffers.iter().position(|buffer| {
                             buffer.document.path.as_ref() == Some(&path)
                                 || this.save_paths.get(&buffer.document.id) == Some(&path)
                         }) {
                             this.activate(index, window, cx);
-                            crate::recent::record(&path, cx);
+                            crate::recent::record(alias.as_ref().unwrap_or(&path), cx);
                         } else if let Some(source) = source {
-                            this.open_loaded_script(path, source, window, cx);
+                            this.open_loaded_script(path, alias, source, window, cx);
                             if let Some(tab) = reopen {
                                 this.restore_closed_tab(tab, cx);
                             }
                         } else {
                             // Save As may have moved the known buffer while we
                             // canonicalized its old name. Read it on the next pass.
+                            let path = alias.unwrap_or(path);
                             this.open_queue.push_front(Request { path, reopen });
                         }
                     }

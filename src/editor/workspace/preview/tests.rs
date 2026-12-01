@@ -224,3 +224,27 @@ fn detached_preview_never_refreshes_another_document_or_recreates_owner(cx: &mut
         assert!(this.error.is_none());
     });
 }
+
+#[gpui_kit::test]
+fn preview_evaluates_symlinked_scripts_at_their_opened_path(cx: &mut TestAppContext) {
+    let (handle, view) = cx.update(|cx| {
+        init(cx);
+        open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| Workspace::new(window, cx))
+        })
+        .unwrap()
+    });
+    handle
+        .update(cx, |_, _, cx| {
+            view.update(cx, |this, cx| {
+                let document = &mut this.buffers[0].document;
+                document.path = Some("/real/target.vpy".into());
+                document.alias = Some("/work/link.vpy".into());
+                assert_eq!(
+                    this.preview_snapshot(0, cx).path,
+                    std::path::PathBuf::from("/work/link.vpy")
+                );
+            })
+        })
+        .unwrap();
+}

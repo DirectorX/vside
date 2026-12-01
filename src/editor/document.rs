@@ -39,6 +39,19 @@ pub fn read_source(path: &Path) -> Result<String> {
     String::from_utf8(bytes).context("Script contains invalid UTF-8")
 }
 
+/// The opened path to keep as a document's identity when it reaches the file
+/// through a symlink. Paths with `.` or `..` are not kept: `link/..` names a
+/// different directory before and after the link is resolved.
+pub fn opened_alias(requested: &Path, resolved: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    (requested.is_absolute()
+        && requested != resolved
+        && !requested
+            .components()
+            .any(|part| matches!(part, Component::CurDir | Component::ParentDir)))
+    .then(|| requested.to_path_buf())
+}
+
 /// Exact bytes, not timestamps: same-size edits and atomic replacements count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiskState {
@@ -112,7 +125,11 @@ pub enum SaveOutcome {
 /// Identity and saved state are independent of tab order and editor focus.
 pub struct Document {
     pub id: DocumentId,
+    /// Resolved file location. All reads, change checks and saves use this.
     pub path: Option<PathBuf>,
+    /// The path as the user opened it when that went through a symlink. Shown
+    /// in the tab and used as the script's `__file__`; never used for file IO.
+    pub alias: Option<PathBuf>,
     pub untitled: usize,
     pub(crate) saved_source: String,
     pub disk: Option<DiskState>,
@@ -128,6 +145,7 @@ impl Document {
         Self {
             id,
             path,
+            alias: None,
             disk,
             revision: 0,
             disk_unavailable: false,
@@ -136,9 +154,13 @@ impl Document {
         }
     }
 
+    /// Where the script believes it lives: the opened path, else the file path.
+    pub fn script_path(&self) -> Option<&Path> {
+        self.alias.as_deref().or(self.path.as_deref())
+    }
+
     pub fn name(&self) -> String {
-        self.path
-            .as_ref()
+        self.script_path()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("Untitled-{}.vpy", self.untitled))
@@ -154,6 +176,10 @@ impl Document {
     }
 
     pub fn did_save(&mut self, path: PathBuf, source: String) {
+        // Save As to another file leaves the symlink behind.
+        if self.path.as_ref() != Some(&path) {
+            self.alias = None;
+        }
         self.path = Some(path);
         self.disk = Some(DiskState::Present(Arc::from(source.as_bytes())));
         self.saved_source = source;
@@ -169,16 +195,28 @@ impl Document {
 }
 
 /// Save through a sibling temporary file so a failed write cannot truncate the
-/// existing document. Keep original permissions; persist replaces atomically.
+/// existing document. Keep original permissions, group and extended attributes;
+/// persist replaces atomically. Hard-linked files are rewritten in place
+/// instead, because a rename would split them from their other names.
 pub fn save_atomic(path: &Path, source: &str, expected: &DiskState) -> Result<SaveOutcome> {
     let current = DiskState::read_limited(path, expected.read_limit());
     if &current != expected || matches!(current, DiskState::Unavailable(_)) {
         return Ok(SaveOutcome::Conflict(current));
     }
+    #[cfg(unix)]
+    if let Ok(metadata) = path.symlink_metadata()
+        && metadata.is_file()
+        && std::os::unix::fs::MetadataExt::nlink(&metadata) > 1
+    {
+        return write_in_place(path, source, expected);
+    }
     let parent = path.parent().context("Document path has no parent")?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     if let Ok(metadata) = path.metadata() {
         anyhow::ensure!(!metadata.permissions().readonly(), "Document is read-only");
+        // Group first: changing it may clear setgid, which permissions restore.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        attributes::copy(path, file.as_file());
         file.as_file().set_permissions(metadata.permissions())?;
     }
     file.write_all(source.as_bytes())?;
@@ -210,7 +248,163 @@ fn persist_checked(
     file.persist(path)
         .map_err(|error| error.error)
         .context("Could not replace document")?;
+    // Make the rename itself durable. The new contents are already synced, so
+    // a failure here is reported but does not undo a completed save.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all())
+    {
+        eprintln!("Could not sync {}: {error}", parent.display());
+    }
     Ok(SaveOutcome::Written)
+}
+
+/// Rewrite a hard-linked document through its existing inode so every name
+/// keeps pointing at the saved contents. Not atomic: an interrupted write can
+/// leave the file partial, which the recovery snapshot of the editor covers.
+#[cfg(unix)]
+fn write_in_place(path: &Path, source: &str, expected: &DiskState) -> Result<SaveOutcome> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("Could not open document for writing")?;
+    let opened = file.metadata()?;
+    anyhow::ensure!(opened.is_file(), "Path is not a regular file");
+    anyhow::ensure!(!opened.permissions().readonly(), "Document is read-only");
+    // Final check, against the same inode we are about to overwrite.
+    let current = DiskState::read_limited(path, expected.read_limit());
+    let unchanged = path
+        .symlink_metadata()
+        .is_ok_and(|now| now.dev() == opened.dev() && now.ino() == opened.ino());
+    if !unchanged || &current != expected || matches!(current, DiskState::Unavailable(_)) {
+        return Ok(SaveOutcome::Conflict(current));
+    }
+    file.set_len(0)?;
+    file.write_all(source.as_bytes())?;
+    file.sync_all()?;
+    Ok(SaveOutcome::Written)
+}
+
+/// Best effort: a document's group and extended attributes (Finder tags and
+/// other macOS metadata, Linux ACLs and user attributes) follow it onto the
+/// replacement file. Nothing here can fail a save.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod attributes {
+    use libc::{c_char, c_int, c_void};
+    use std::{
+        ffi::CString,
+        os::{
+            fd::AsRawFd,
+            unix::fs::{MetadataExt, OpenOptionsExt},
+        },
+        path::Path,
+    };
+
+    /// Per-call bound for the attribute name list and each attribute value.
+    const LIMIT: usize = 1 << 20;
+
+    pub(super) fn copy(original: &Path, replacement: &std::fs::File) {
+        let Ok(source) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(original)
+        else {
+            return;
+        };
+        let (from, to) = (source.as_raw_fd(), replacement.as_raw_fd());
+        if let (Ok(old), Ok(new)) = (source.metadata(), replacement.metadata())
+            && old.gid() != new.gid()
+        {
+            // SAFETY: valid open descriptor; uid -1 leaves the owner unchanged.
+            // Fails harmlessly unless we are a member of the group.
+            unsafe { libc::fchown(to, libc::uid_t::MAX, old.gid()) };
+        }
+        let Some(names) = read(|buffer, size| {
+            // SAFETY: buffer is null with size 0, or valid for `size` bytes.
+            unsafe { list(from, buffer.cast(), size) }
+        }) else {
+            return;
+        };
+        for name in names
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+        {
+            let Ok(name) = CString::new(name) else {
+                continue;
+            };
+            let Some(value) = read(|buffer, size| {
+                // SAFETY: NUL-terminated name; buffer null with size 0 or valid.
+                unsafe { get(from, name.as_ptr(), buffer.cast(), size) }
+            }) else {
+                continue;
+            };
+            // SAFETY: NUL-terminated name; value valid for its length.
+            unsafe { set(to, name.as_ptr(), value.as_ptr().cast(), value.len()) };
+        }
+    }
+
+    /// Size query, then fetch. A value that grows in between is skipped.
+    fn read(call: impl Fn(*mut u8, usize) -> isize) -> Option<Vec<u8>> {
+        let size = usize::try_from(call(std::ptr::null_mut(), 0)).ok()?;
+        if size > LIMIT {
+            return None;
+        }
+        let mut buffer = vec![0; size];
+        let count = usize::try_from(call(buffer.as_mut_ptr(), size)).ok()?;
+        buffer.truncate(count);
+        Some(buffer)
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe fn list(fd: c_int, names: *mut c_char, size: usize) -> isize {
+        unsafe { libc::flistxattr(fd, names, size, 0) }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe fn get(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize {
+        unsafe { libc::fgetxattr(fd, name, value, size, 0, 0) }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe fn set(fd: c_int, name: *const c_char, value: *const c_void, size: usize) {
+        unsafe { libc::fsetxattr(fd, name, value, size, 0, 0) };
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn list(fd: c_int, names: *mut c_char, size: usize) -> isize {
+        unsafe { libc::flistxattr(fd, names, size) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn get(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize {
+        unsafe { libc::fgetxattr(fd, name, value, size) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn set(fd: c_int, name: *const c_char, value: *const c_void, size: usize) {
+        unsafe { libc::fsetxattr(fd, name, value, size, 0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_for_test(file: &std::fs::File, name: &str, value: &[u8]) -> bool {
+        let name = CString::new(name).unwrap();
+        // SAFETY: NUL-terminated name; value valid for its length.
+        unsafe {
+            set(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+            )
+        };
+        get_for_test(file, name.to_str().unwrap()).as_deref() == Some(value)
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_for_test(file: &std::fs::File, name: &str) -> Option<Vec<u8>> {
+        let name = CString::new(name).unwrap();
+        read(|buffer, size| {
+            // SAFETY: NUL-terminated name; buffer null with size 0 or valid.
+            unsafe { get(file.as_raw_fd(), name.as_ptr(), buffer.cast(), size) }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +581,105 @@ mod tests {
         ));
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
         assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_saves_keep_every_name_on_the_same_file() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        let other = directory.path().join("other-name.vpy");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::hard_link(&path, &other).unwrap();
+        let expected = DiskState::read(&path);
+        assert!(matches!(
+            save_atomic(&path, "new", &expected).unwrap(),
+            SaveOutcome::Written
+        ));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
+        assert_eq!(path.metadata().unwrap().nlink(), 2);
+        assert_eq!(
+            path.metadata().unwrap().ino(),
+            other.metadata().unwrap().ino()
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_saves_still_detect_external_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::hard_link(&path, directory.path().join("other-name.vpy")).unwrap();
+        let expected = DiskState::read(&path);
+        std::fs::write(&path, "external").unwrap();
+        assert!(matches!(
+            save_atomic(&path, "mine", &expected).unwrap(),
+            SaveOutcome::Conflict(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn atomic_saves_keep_extended_attributes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "old").unwrap();
+        let name = if cfg!(target_os = "macos") {
+            "com.example.vside-test"
+        } else {
+            "user.vside-test"
+        };
+        if !attributes::set_for_test(&std::fs::File::open(&path).unwrap(), name, b"tag") {
+            eprintln!("skipping: filesystem does not support extended attributes");
+            return;
+        }
+        let expected = DiskState::read(&path);
+        assert!(matches!(
+            save_atomic(&path, "new", &expected).unwrap(),
+            SaveOutcome::Written
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(
+            attributes::get_for_test(&std::fs::File::open(&path).unwrap(), name).as_deref(),
+            Some(&b"tag"[..])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_saves_keep_permissions_and_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("script.vpy");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = path.metadata().unwrap();
+        let expected = DiskState::read(&path);
+        assert!(matches!(
+            save_atomic(&path, "new", &expected).unwrap(),
+            SaveOutcome::Written
+        ));
+        let after = path.metadata().unwrap();
+        assert_ne!(before.ino(), after.ino());
+        assert_eq!(after.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(after.gid(), before.gid());
+    }
+
+    #[test]
+    fn alias_names_the_tab_until_save_as_moves_the_document() {
+        let mut document = Document::new(1, 1, Some("/real/target.vpy".into()), "a".into());
+        document.alias = Some("/work/link.vpy".into());
+        assert_eq!(document.name(), "link.vpy");
+        assert_eq!(document.script_path(), Some(Path::new("/work/link.vpy")));
+        document.did_save("/real/target.vpy".into(), "b".into());
+        assert_eq!(document.alias.as_deref(), Some(Path::new("/work/link.vpy")));
+        document.did_save("/elsewhere/copy.vpy".into(), "c".into());
+        assert_eq!(document.alias, None);
+        assert_eq!(document.name(), "copy.vpy");
     }
 
     #[test]

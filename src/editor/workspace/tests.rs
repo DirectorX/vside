@@ -1892,3 +1892,51 @@ fn keyboard_new_creates_exactly_one_document(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn symlinked_scripts_keep_their_opened_path_and_save_through_to_the_target(
+    cx: &mut TestAppContext,
+) {
+    use crate::app_menus::SaveDocument;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("real")).unwrap();
+    let target = root.join("real/target.vpy");
+    let link = root.join("link.vpy");
+    std::fs::write(&target, "old = 1\n").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let (handle, view) = workspace(cx);
+    open_files(handle, &view, vec![link.clone()], cx);
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert_eq!(this.buffers.len(), 1);
+        let document = &this.buffers[0].document;
+        assert_eq!(document.path.as_ref(), Some(&target));
+        assert_eq!(document.alias.as_ref(), Some(&link));
+        assert_eq!(document.name(), "link.vpy");
+        assert_eq!(document.script_path(), Some(link.as_path()));
+    });
+    // The same file opened by its real name is the same tab.
+    open_files(handle, &view, vec![target.clone()], cx);
+    cx.update(|cx| assert_eq!(view.read(cx).buffers.len(), 1));
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |this, cx| {
+                this.buffers[0]
+                    .editor
+                    .update(cx, |editor, cx| editor.set_value("new = 2\n", window, cx));
+                this.save_document(&SaveDocument, window, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "new = 2\n");
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&link).unwrap(), target);
+    cx.update(|cx| {
+        let this = view.read(cx);
+        assert!(!this.dirty(0, cx));
+        assert_eq!(this.buffers[0].document.alias.as_ref(), Some(&link));
+    });
+}

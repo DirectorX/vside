@@ -49,6 +49,30 @@ fn read_only_directory_supports_real_vsscript_snapshot() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires installed VapourSynth/VSScript"]
+fn symlinked_script_imports_modules_next_to_the_link() {
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    let work = root.path().join("work");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(real.join("target.vpy"), "pass\n").unwrap();
+    std::fs::write(work.join("symlink_neighbour.py"), "width = 80\n").unwrap();
+    let link = work.join("link.vpy");
+    std::os::unix::fs::symlink(real.join("target.vpy"), &link).unwrap();
+    let filename = serde_json::to_string(&link.to_string_lossy()).unwrap();
+    let snapshot = ScriptSnapshot {
+        path: link,
+        source: format!(
+            "import vapoursynth as vs\nimport symlink_neighbour\nassert __file__ == {filename}\nvs.core.std.BlankClip(width=symlink_neighbour.width, height=64, length=1, format=vs.YUV420P8).set_output()\n"
+        ),
+    };
+    let (_, outputs) = evaluate(&snapshot, || false).unwrap();
+    assert_eq!(outputs[0].width, 80);
+}
+
+#[cfg(unix)]
+#[test]
 fn in_memory_snapshot_preserves_paths_and_restores_process_state_after_errors() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();

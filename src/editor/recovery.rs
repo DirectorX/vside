@@ -19,6 +19,8 @@ const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tab {
     pub path: Option<PathBuf>,
+    /// Symlinked path the file was opened through (`Document::alias`).
+    pub alias: Option<PathBuf>,
     pub untitled: usize,
     // None means reopen the file from disk after a successful normal Quit.
     pub source: Option<String>,
@@ -348,7 +350,8 @@ fn number(value: &Value) -> Result<usize> {
 impl Snapshot {
     fn encode(&self) -> Value {
         json!({ "version": 1, "active": self.active, "tabs": self.tabs.iter().map(|tab| {
-            json!({ "path": tab.path.as_deref().map(encode_path), "untitled": tab.untitled,
+            json!({ "path": tab.path.as_deref().map(encode_path),
+                "alias": tab.alias.as_deref().map(encode_path), "untitled": tab.untitled,
                 "source": tab.source, "saved": tab.saved, "disk": encode_disk(&tab.disk),
                 "unavailable": tab.unavailable, "selection": [tab.selection.start, tab.selection.end],
                 "reversed": tab.reversed, "scroll": tab.scroll })
@@ -367,6 +370,12 @@ impl Snapshot {
         let mut untitled = std::collections::HashSet::new();
         for entry in entries {
             let path = decode_path(&entry["path"])?;
+            // Optional: sessions written before aliases existed have no key.
+            let alias = entry.get("alias").map_or(Ok(None), decode_path)?;
+            ensure!(
+                path.is_some() || alias.is_none(),
+                "Untitled tab has an alias"
+            );
             let index = number(&entry["untitled"])?;
             ensure!(index < usize::MAX, "Invalid untitled counter");
             if let Some(path) = &path {
@@ -400,6 +409,7 @@ impl Snapshot {
             }
             tabs.push(Tab {
                 path,
+                alias,
                 untitled: index,
                 source,
                 saved: entry["saved"]

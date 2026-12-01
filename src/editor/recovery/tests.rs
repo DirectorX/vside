@@ -5,6 +5,7 @@ fn sample() -> Snapshot {
         active: 0,
         tabs: vec![Tab {
             path: None,
+            alias: None,
             untitled: 3,
             source: Some("π = 2\n".into()),
             saved: "π = 1\n".into(),
@@ -22,12 +23,31 @@ fn snapshot_round_trip_preserves_dirty_baselines_and_raw_bytes() {
     let mut snapshot = sample();
     snapshot.tabs.push(Tab {
         path: Some(std::env::temp_dir().join("test.vpy")),
+        alias: Some(std::env::temp_dir().join("link.vpy")),
         disk: Some(DiskState::Present(Arc::from(&b"\xff\0"[..]))),
         unavailable: true,
         ..snapshot.tabs[0].clone()
     });
     let decoded = Snapshot::decode(&serde_json::to_vec(&snapshot.encode()).unwrap()).unwrap();
     assert_eq!(snapshot, decoded);
+}
+
+#[test]
+fn sessions_without_aliases_still_restore() {
+    let mut snapshot = sample();
+    snapshot.tabs[0].path = Some(std::env::temp_dir().join("test.vpy"));
+    snapshot.tabs[0].disk = Some(DiskState::Missing);
+    let mut encoded = snapshot.encode();
+    encoded["tabs"][0].as_object_mut().unwrap().remove("alias");
+    let decoded = Snapshot::decode(&serde_json::to_vec(&encoded).unwrap()).unwrap();
+    assert_eq!(decoded, snapshot);
+}
+
+#[test]
+fn untitled_tabs_cannot_carry_an_alias() {
+    let mut snapshot = sample();
+    snapshot.tabs[0].alias = Some(std::env::temp_dir().join("link.vpy"));
+    assert!(Snapshot::decode(&serde_json::to_vec(&snapshot.encode()).unwrap()).is_err());
 }
 
 #[test]

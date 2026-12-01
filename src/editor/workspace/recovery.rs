@@ -8,6 +8,7 @@ impl Workspace {
         let scroll = editor.scroll_offset();
         Tab {
             path: buffer.document.path.clone(),
+            alias: buffer.document.alias.clone(),
             untitled: buffer.document.untitled,
             source: Some(editor.value().to_string()),
             saved: buffer.document.saved_source.clone(),
@@ -141,6 +142,7 @@ impl Workspace {
             };
             self.add_buffer(tab.path, source.clone(), window, cx);
             let buffer = self.buffers.last_mut().unwrap();
+            buffer.document.alias = tab.alias;
             buffer.initial_placeholder = false;
             buffer.document.untitled = tab.untitled;
             self.untitled = self.untitled.max(tab.untitled);

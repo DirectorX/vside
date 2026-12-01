@@ -106,15 +106,16 @@ fn open_recent_command(host: &DocumentHost, path: std::path::PathBuf, cx: &mut A
     }
     let loaded = path.canonicalize().and_then(|resolved| {
         let source = std::fs::read_to_string(&resolved)?;
-        Ok((resolved, source))
+        let alias = editor::opened_alias(&path, &resolved);
+        Ok((resolved, alias, source))
     });
     match loaded {
-        Ok((path, source)) => {
+        Ok((path, alias, source)) => {
             let (handle, workspace) = document_window(host, cx);
             _ = handle.update(cx, |_, window, cx| {
                 window.activate_window();
                 workspace.update(cx, |this, cx| {
-                    this.open_loaded_script(path, source, window, cx)
+                    this.open_loaded_script(path, alias, source, window, cx)
                 });
             });
         }

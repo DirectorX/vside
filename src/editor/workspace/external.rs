@@ -525,8 +525,11 @@ impl Workspace {
                         this.saving.remove(&id);
                         this.save_paths.remove(&id);
                         if let Some(index) = this.index(id) {
-                            crate::recent::record(&path, cx);
-                            this.buffers[index].document.did_save(path, saved_source);
+                            let document = &mut this.buffers[index].document;
+                            document.did_save(path, saved_source);
+                            if let Some(path) = document.script_path() {
+                                crate::recent::record(path, cx);
+                            }
                             this.buffers[index].external = None;
                             this.notify_preview_source(id, cx);
                         }

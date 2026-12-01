@@ -8,8 +8,8 @@ impl Workspace {
         ScriptSnapshot {
             source: self.source(index, cx),
             path: document
-                .path
-                .clone()
+                .script_path()
+                .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| self.directory.join(document.name())),
         }
     }
@@ -21,8 +21,8 @@ impl Workspace {
         let buffer = &self.buffers[index];
         let path = buffer
             .document
-            .path
-            .clone()
+            .script_path()
+            .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| self.directory.join(buffer.document.name()));
         buffer
             .script_editor

@@ -27,6 +27,7 @@ fn setup(
 fn tab(source: &str) -> Tab {
     Tab {
         path: None,
+        alias: None,
         untitled: 7,
         source: Some(source.into()),
         saved: STARTER.into(),

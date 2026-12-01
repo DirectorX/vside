@@ -560,9 +560,12 @@ impl Workspace {
         self.start_open(window, cx);
     }
 
+    /// `path` is the resolved file; `alias` is the symlinked path it was opened
+    /// through, if any (see `document::opened_alias`).
     pub(crate) fn open_loaded_script(
         &mut self,
         path: PathBuf,
+        alias: Option<PathBuf>,
         source: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -587,9 +590,10 @@ impl Workspace {
                 self.untitled = 0;
             }
             self.add_buffer(Some(path.clone()), source, window, cx);
+            self.buffers.last_mut().unwrap().document.alias = alias.clone();
         }
         self.error = None;
-        crate::recent::record(&path, cx);
+        crate::recent::record(alias.as_ref().unwrap_or(&path), cx);
         cx.notify();
     }
 

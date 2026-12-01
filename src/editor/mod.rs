@@ -7,6 +7,7 @@ mod recovery;
 mod signature;
 mod workspace;
 
+pub(crate) use document::opened_alias;
 pub use workspace::{CloseGoal, Workspace};
 
 pub fn init(cx: &mut gpui_kit::App) {

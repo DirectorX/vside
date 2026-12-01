@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod bootstrap_tests;
+mod catalog;
 mod color;
 mod enhancement;
 #[cfg(test)]
@@ -18,185 +19,13 @@ use std::{
 };
 use vapoursynth::prelude::*;
 
+pub(crate) use catalog::{
+    FilterCatalog, MethodParameter, RuntimeFilterInfo, VideoNodeCatalog, discover_filters,
+};
+
 // The snapshot bootstrap temporarily changes process CWD during evaluation.
 // Serialize evaluation across preview windows; all app file paths are absolute.
 static EVALUATION: Mutex<()> = Mutex::new(());
-
-pub(crate) type FilterCatalog =
-    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
-
-#[derive(Clone, Default)]
-pub(crate) struct RuntimeFilterInfo {
-    pub returns: String,
-    pub accepts_video_receiver: bool,
-    pub accepts_audio_receiver: bool,
-    pub doc: Option<String>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct VideoNodeCatalog {
-    pub methods: std::collections::HashMap<String, Vec<MethodParameter>>,
-    pub audio_methods: std::collections::HashMap<String, Vec<MethodParameter>>,
-    pub audio_members: std::collections::BTreeMap<String, bool>,
-    pub filter_info: std::collections::HashMap<String, RuntimeFilterInfo>,
-    pub module_members: MemberMap,
-    pub module_methods: MethodMap,
-    pub core_members: MemberMap,
-    pub core_methods: MethodMap,
-    pub objects: Vec<InspectableObject>,
-    pub observed: std::collections::HashMap<String, String>,
-    pub members: std::collections::BTreeMap<String, bool>,
-    pub filters: std::collections::HashSet<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct InspectableObject {
-    pub name: String,
-    pub members: MemberMap,
-    pub methods: MethodMap,
-}
-
-// Python inspect metadata: name, parameter kind, and optional runtime-formatted default.
-pub(crate) type MethodParameter = (String, String, Option<String>);
-type MemberMap = std::collections::BTreeMap<String, bool>;
-type MethodMap = std::collections::HashMap<String, Vec<MethodParameter>>;
-type ObjectProbe = (String, MemberMap, MethodMap);
-
-/// Keyed probe result. Several fields share a type, so names (not positions)
-/// keep the Python producer and this consumer from silently swapping them.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProbeCatalog {
-    plugins: FilterCatalog,
-    module_members: MemberMap,
-    module_methods: MethodMap,
-    video_members: MemberMap,
-    video_methods: MethodMap,
-    video_filters: std::collections::HashSet<String>,
-    audio_members: MemberMap,
-    audio_methods: MethodMap,
-    filter_info: std::collections::HashMap<String, ProbeFilterInfo>,
-    core_members: MemberMap,
-    core_methods: MethodMap,
-    objects: Vec<ObjectProbe>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProbeFilterInfo {
-    returns: String,
-    doc: String,
-    accepts_video_receiver: bool,
-    accepts_audio_receiver: bool,
-}
-
-pub(crate) fn discover_filters() -> Result<(FilterCatalog, VideoNodeCatalog)> {
-    let _guard = EVALUATION
-        .lock()
-        .map_err(|_| anyhow!("VSScript evaluation lock failed"))?;
-    let api = API::get().context("VapourSynth/VSScript unavailable")?;
-    let mut env = Environment::new()?;
-    env.eval_script(
-        r#"
-import enum as _enum
-import inspect as _inspect
-import json as _json
-import vapoursynth as _vs
-_plugins = [(p.namespace, list(p.functions())) for p in _vs.core.plugins()]
-def _members(cls):
-    return {name: callable(getattr(cls, name)) for name in dir(cls) if not name.startswith('_')}
-def _methods(cls):
-    result = {}
-    for name, method in _members(cls).items():
-        if not method:
-            continue
-        try:
-            params = list(_inspect.signature(getattr(cls, name)).parameters.values())
-            if params and params[0].name in ('self', 'cls'):
-                params = params[1:]
-            result[name] = [(p.name, p.kind.name, None if p.default is p.empty else repr(p.default)[:256])
-                            for p in params]
-        except (TypeError, ValueError):
-            pass
-    return result
-_vside_catalog = _json.dumps({
-    'plugins': {ns: {f.name: f.signature for f in funcs} for ns, funcs in _plugins},
-    'module_members': {name: callable(getattr(_vs, name)) for name in dir(_vs) if not name.startswith('_')},
-    'module_methods': _methods(_vs),
-    'video_members': {name: callable(getattr(_vs.VideoNode, name))
-                      for name in dir(_vs.VideoNode) if not name.startswith('_')},
-    'video_methods': _methods(_vs.VideoNode),
-    'video_filters': [f'core.{ns}.{f.name}' for ns, funcs in _plugins for f in funcs
-                      if f.return_signature.rstrip(';').split(':')[1:2] == ['vnode']
-                      and ';' not in f.return_signature.rstrip(';')],
-    'audio_members': _members(_vs.AudioNode),
-    'audio_methods': _methods(_vs.AudioNode),
-    'filter_info': {f'core.{ns}.{f.name}': {
-        'returns': f.return_signature,
-        'doc': (_inspect.getdoc(f) or '')[:2048],
-        'accepts_video_receiver': f.signature.split(';', 1)[0].split(':')[1:2] in (['vnode'], ['vnode[]']),
-        'accepts_audio_receiver': f.signature.split(';', 1)[0].split(':')[1:2] in (['anode'], ['anode[]']),
-    } for ns, funcs in _plugins for f in funcs},
-    'core_members': _members(_vs.Core),
-    'core_methods': _methods(_vs.Core),
-    'objects': [(name, _members(cls), _methods(cls))
-                for name, cls in vars(_vs).items() if name in ('VideoFrame', 'AudioFrame', 'VideoFormat', 'FrameProps')
-                and isinstance(cls, type)]
-               + [(name, {member: False for member in cls.__members__}, {})
-                  for name, cls in vars(_vs).items() if not name.startswith('_') and isinstance(cls, _enum.EnumMeta)],
-}).encode('utf-8')
-"#,
-    )?;
-    let mut variables = OwnedMap::new(api);
-    env.get_variable("_vside_catalog", &mut variables)?;
-    let bytes = variables.get_data("_vside_catalog")?;
-    ensure!(
-        bytes.len() <= 1024 * 1024,
-        "VapourSynth catalog exceeds size limit"
-    );
-    let catalog: ProbeCatalog =
-        serde_json::from_slice(bytes).context("Malformed VapourSynth catalog")?;
-    let filter_info = catalog
-        .filter_info
-        .into_iter()
-        .map(|(name, info)| {
-            (
-                name,
-                RuntimeFilterInfo {
-                    returns: info.returns,
-                    accepts_video_receiver: info.accepts_video_receiver,
-                    accepts_audio_receiver: info.accepts_audio_receiver,
-                    doc: (!info.doc.is_empty()).then_some(info.doc),
-                },
-            )
-        })
-        .collect();
-    Ok((
-        catalog.plugins,
-        VideoNodeCatalog {
-            methods: catalog.video_methods,
-            audio_methods: catalog.audio_methods,
-            audio_members: catalog.audio_members,
-            filter_info,
-            module_members: catalog.module_members,
-            module_methods: catalog.module_methods,
-            core_members: catalog.core_members,
-            core_methods: catalog.core_methods,
-            objects: catalog
-                .objects
-                .into_iter()
-                .map(|(name, members, methods)| InspectableObject {
-                    name,
-                    members,
-                    methods,
-                })
-                .collect(),
-            members: catalog.video_members,
-            filters: catalog.video_filters,
-            ..Default::default()
-        },
-    ))
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptSnapshot {
@@ -369,73 +198,21 @@ impl RuntimeSession {
         let (ready, result) = async_channel::bounded(1);
         std::thread::Builder::new()
             .name("vside-vsscript".into())
-            .spawn(move || {
-                let environment = evaluate(&snapshot, || ready.is_closed());
-                match environment {
-                    Ok((mut environment, outputs)) => {
-                        let completion = if ready.is_closed() {
-                            return;
-                        } else {
-                            preview_completion_facts(&mut environment)
-                                .ok()
-                                .map(std::sync::Arc::new)
-                        };
-                        if ready.send_blocking(Ok((outputs, completion))).is_err() {
-                            return;
-                        }
-                        // Remember only the interpretation requirement per output,
-                        // never RPU/mapping/DM data. Missing RPU after detection
-                        // must fail, not silently become a different SDR/HDR view.
-                        // Likewise, paired transport cannot disappear on a MEL
-                        // scene and silently select the unpaired float grid.
-                        let mut dovi_outputs = std::collections::HashSet::new();
-                        let mut paired_outputs = std::collections::HashSet::new();
-                        while let Ok(request) = receiver.recv() {
-                            if request.reply.is_closed() {
-                                continue;
-                            }
-                            let mode = match &request.reply {
-                                FrameReply::Presented { mode, .. }
-                                | FrameReply::Source { mode, .. } => *mode,
-                            };
-                            let decode_mode = if mode == DisplayMode::Auto
-                                && dovi_outputs.contains(&request.output)
-                            {
-                                DisplayMode::DoviCore
-                            } else {
-                                mode
-                            };
-                            let require_enhancement = paired_outputs.contains(&request.output);
-                            let source = decode_frame_observed(
-                                (&environment, Some(&snapshot)),
-                                request.output,
-                                request.frame,
-                                decode_mode,
-                                request.overrides,
-                                require_enhancement,
-                                |paired| {
-                                    dovi_outputs.insert(request.output);
-                                    if paired {
-                                        paired_outputs.insert(request.output);
-                                    }
-                                },
-                            );
-                            if request.reply.is_closed() {
-                                continue;
-                            }
-                            match request.reply {
-                                FrameReply::Presented { mode, reply } => {
-                                    _ = reply.send_blocking(source.and_then(|s| s.present(mode)));
-                                }
-                                FrameReply::Source { reply, .. } => {
-                                    _ = reply.send_blocking(source);
-                                }
-                            }
-                        }
+            .spawn(move || match evaluate(&snapshot, || ready.is_closed()) {
+                Ok((mut environment, outputs)) => {
+                    if ready.is_closed() {
+                        return;
                     }
-                    Err(error) => {
-                        _ = ready.send_blocking(Err(error));
+                    let completion = preview_completion_facts(&mut environment)
+                        .ok()
+                        .map(std::sync::Arc::new);
+                    if ready.send_blocking(Ok((outputs, completion))).is_err() {
+                        return;
                     }
+                    serve_frames(&environment, &snapshot, receiver);
+                }
+                Err(error) => {
+                    _ = ready.send_blocking(Err(error));
                 }
             })?;
         let (outputs, completion) = receive(result).await?;
@@ -523,6 +300,61 @@ impl RuntimeSession {
             })
             .map_err(|_| anyhow!("VapourSynth worker stopped"))?;
         receive(result).await
+    }
+}
+
+/// Answer frame requests on the session's VSScript worker until every
+/// `RuntimeSession` handle is dropped and the request queue closes.
+fn serve_frames(
+    environment: &Environment,
+    snapshot: &ScriptSnapshot,
+    receiver: mpsc::Receiver<FrameRequest>,
+) {
+    // Remember only the interpretation requirement per output,
+    // never RPU/mapping/DM data. Missing RPU after detection
+    // must fail, not silently become a different SDR/HDR view.
+    // Likewise, paired transport cannot disappear on a MEL
+    // scene and silently select the unpaired float grid.
+    let mut dovi_outputs = std::collections::HashSet::new();
+    let mut paired_outputs = std::collections::HashSet::new();
+    while let Ok(request) = receiver.recv() {
+        if request.reply.is_closed() {
+            continue;
+        }
+        let mode = match &request.reply {
+            FrameReply::Presented { mode, .. } | FrameReply::Source { mode, .. } => *mode,
+        };
+        let decode_mode = if mode == DisplayMode::Auto && dovi_outputs.contains(&request.output) {
+            DisplayMode::DoviCore
+        } else {
+            mode
+        };
+        let require_enhancement = paired_outputs.contains(&request.output);
+        let source = decode_frame_observed(
+            (environment, Some(snapshot)),
+            request.output,
+            request.frame,
+            decode_mode,
+            request.overrides,
+            require_enhancement,
+            |paired| {
+                dovi_outputs.insert(request.output);
+                if paired {
+                    paired_outputs.insert(request.output);
+                }
+            },
+        );
+        if request.reply.is_closed() {
+            continue;
+        }
+        match request.reply {
+            FrameReply::Presented { mode, reply } => {
+                _ = reply.send_blocking(source.and_then(|s| s.present(mode)));
+            }
+            FrameReply::Source { reply, .. } => {
+                _ = reply.send_blocking(source);
+            }
+        }
     }
 }
 
@@ -956,299 +788,4 @@ fn format_properties(frame: &Frame<'_>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn source_fixture() -> SourceFrame {
-        use crate::video::{ColorMetadata, SampleKind, SourceFamily, SourceFormat};
-        let precision = Arc::new(
-            VideoFrame::new(
-                2,
-                1,
-                vec![[1.5, -0.1, 0.25], [0.5, 0.75, 1.]],
-                SourceFormat {
-                    family: SourceFamily::Rgb,
-                    sample: SampleKind::Float,
-                    bits: 32,
-                    subsampling: (0, 0),
-                },
-                ColorMetadata::default(),
-            )
-            .unwrap(),
-        );
-        SourceFrame {
-            width: 2,
-            height: 1,
-            crop_alignment: (2, 2),
-            precision,
-            properties: "original source properties".into(),
-        }
-    }
-    #[test]
-    fn binary_dv_properties_are_reported_as_unapplied_not_rendered_as_text() {
-        let data = [0, 255, 27, 10, 13, 1];
-        let text = format_data_property("DolbyVisionRPU", &data);
-        assert_eq!(text, "6 bytes (opaque Dolby Vision metadata; unapplied)");
-        assert!(!text.chars().any(char::is_control));
-        assert_eq!(
-            format_data_property("_DurationLabel", b"ordinary"),
-            "ordinary"
-        );
-    }
-    #[test]
-    fn deferred_presentation_retains_source_identity_and_properties() {
-        let source = source_fixture();
-        let precision = source.precision.clone();
-        let expected = present(&precision, DisplayMode::Auto, DisplayTarget::platform()).unwrap();
-        let frame = source.present(DisplayMode::Auto).unwrap();
-        assert!(Arc::ptr_eq(&precision, &frame.precision));
-        assert_eq!(frame.rgba, expected.rgba);
-        assert_eq!(frame.presentation, expected.presentation);
-        assert_eq!(frame.crop_alignment, (2, 2));
-        assert_eq!(frame.properties, "original source properties");
-        assert_eq!(frame.precision.rgb()[0], [1.5, -0.1, 0.25]);
-    }
-    #[test]
-    fn deferred_presentation_rejects_mismatched_dimensions() {
-        let mut source = source_fixture();
-        source.width = 3;
-        assert_eq!(
-            source.present(DisplayMode::Auto).err().unwrap().to_string(),
-            "Mismatched source frame dimensions"
-        );
-    }
-    #[test]
-    fn source_request_uses_one_decode_reply_without_presentation() {
-        use std::{
-            future::Future,
-            task::{Context, Poll, Waker},
-        };
-        let (requests, receiver) = mpsc::channel::<FrameRequest>();
-        let session = RuntimeSession {
-            requests,
-            completion: None,
-        };
-        let source = {
-            let mut future = std::pin::pin!(session.source_frame(7, 11, DisplayMode::DoviCore));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(future.as_mut().poll(&mut cx).is_pending());
-            let request = receiver.try_recv().unwrap();
-            assert_eq!((request.output, request.frame), (7, 11));
-            let FrameReply::Source { mode, reply } = request.reply else {
-                panic!("Unexpected presentation request");
-            };
-            assert_eq!(mode, DisplayMode::DoviCore);
-            assert!(reply.send_blocking(Ok(source_fixture())).is_ok());
-            let Poll::Ready(Ok(source)) = future.as_mut().poll(&mut cx) else {
-                panic!("Missing source reply");
-            };
-            source
-        };
-        assert_eq!(source.precision.dimensions(), (2, 1));
-        assert_eq!(source.properties, "original source properties");
-        drop(session);
-        assert!(receiver.recv().is_err(), "Unexpected second decode request");
-    }
-    #[test]
-    fn cancelling_frame_futures_closes_both_reply_kinds() {
-        use std::{
-            future::Future,
-            task::{Context, Waker},
-        };
-        for source in [false, true] {
-            let (requests, receiver) = mpsc::channel::<FrameRequest>();
-            let session = RuntimeSession {
-                requests,
-                completion: None,
-            };
-            let request = {
-                let mut future = std::pin::pin!(async {
-                    if source {
-                        session
-                            .source_frame(0, 0, DisplayMode::Auto)
-                            .await
-                            .map(|_| ())
-                    } else {
-                        session.frame(0, 0, DisplayMode::Auto).await.map(|_| ())
-                    }
-                });
-                let mut cx = Context::from_waker(Waker::noop());
-                assert!(future.as_mut().poll(&mut cx).is_pending());
-                let request = receiver.try_recv().unwrap();
-                assert!(!request.reply.is_closed());
-                request
-            };
-            assert!(
-                request.reply.is_closed(),
-                "Cancelled requests must skip queued/late presentation work"
-            );
-        }
-    }
-    #[gpui_kit::test]
-    async fn source_request_reports_disconnected_worker(_cx: &mut gpui_kit::TestAppContext) {
-        let result = RuntimeSession::disconnected()
-            .source_frame(0, 0, DisplayMode::Auto)
-            .await;
-        assert_eq!(
-            result.err().unwrap().to_string(),
-            "VapourSynth worker stopped"
-        );
-    }
-    #[test]
-    fn planar_float_rgb_preserves_excursions_and_sub_byte_steps() {
-        let mut output = Vec::with_capacity(2);
-        append_row(&[1.5, 1. / 1023.], &[-0.1, 0.5], &[0., 0.75], &mut output).unwrap();
-        assert_eq!(output, [[1.5, -0.1, 0.], [1. / 1023., 0.5, 0.75]]);
-    }
-
-    #[test]
-    fn appended_rows_preserve_all_float_bits_and_reject_mismatched_planes() {
-        let bits = [
-            0, 0x80000000, 1, 0x7f800000, 0xff800000, 0x7fc12345, 0xffc54321,
-        ];
-        let r = bits.map(f32::from_bits);
-        let g = r.map(|v| f32::from_bits(v.to_bits() ^ 0x80000000));
-        let b = r;
-        let mut output = vec![[0.25; 3]];
-        append_row(&r, &g, &b, &mut output).unwrap();
-        append_row(&r[..3], &g[..3], &b[..3], &mut output).unwrap();
-        for (i, pixel) in output[1..].iter().enumerate() {
-            let n = if i < r.len() { i } else { i - r.len() };
-            assert_eq!(
-                pixel.map(f32::to_bits),
-                [r[n].to_bits(), g[n].to_bits(), b[n].to_bits()]
-            );
-        }
-        let before: Vec<_> = output.iter().map(|p| p.map(f32::to_bits)).collect();
-        assert!(append_row(&r, &g[..2], &b, &mut output).is_err());
-        assert_eq!(
-            output
-                .iter()
-                .map(|p| p.map(f32::to_bits))
-                .collect::<Vec<_>>(),
-            before
-        );
-    }
-    #[test]
-    #[ignore = "requires installed VapourSynth/VSScript"]
-    fn script_evaluation_error_exposes_original_line() {
-        let directory = tempfile::tempdir().unwrap();
-        let snapshot = ScriptSnapshot {
-            path: directory.path().join("owner.vpy"),
-            source: "def fail():\n    raise RuntimeError('example failure')\nfail()\n".into(),
-        };
-        let error = evaluate(&snapshot, || false).unwrap_err();
-        assert_eq!(
-            error
-                .downcast_ref::<ScriptErrorLocation>()
-                .map(|location| location.line),
-            Some(2),
-            "{error:#}"
-        );
-        assert!(format!("{error:#}").contains("example failure"));
-    }
-
-    #[test]
-    #[ignore = "requires installed VapourSynth/VSScript"]
-    fn preview_completion_collects_real_types_without_reexecuting_script() {
-        let dir = tempfile::tempdir().unwrap();
-        let snapshot = ScriptSnapshot {
-            path: dir.path().join("completion.vpy"),
-            source: "import vapoursynth as vs\ndef make_clip():\n    return vs.core.std.BlankClip()\nclip = make_clip()\nclip.set_output()\nnumber = 42\nexec = None\nglobals = None\n".into(),
-        };
-        let (mut environment, _) = evaluate(&snapshot, || false).unwrap();
-        let facts = super::preview_completion_facts(&mut environment).unwrap();
-        assert_eq!(
-            facts.bindings.get("clip").map(String::as_str),
-            Some("VideoNode")
-        );
-        assert!(!facts.bindings.contains_key("number"));
-        assert!(facts.plugins["std"]["BlankClip"].0.contains("width:int"));
-    }
-
-    #[test]
-    #[ignore = "requires installed VapourSynth/VSScript"]
-    fn deferred_frame_error_exposes_original_line() {
-        let directory = tempfile::tempdir().unwrap();
-        let snapshot = ScriptSnapshot {
-            path: directory.path().join("owner.vpy"),
-            source: "import vapoursynth as vs\nclip = vs.core.std.BlankClip(width=4, height=4, length=2)\ndef select(n, f):\n    if n == 1:\n        raise RuntimeError('selector failure')\n    return f\nclip.std.ModifyFrame(clips=clip, selector=select).set_output()\n".into(),
-        };
-        let (environment, _) = evaluate(&snapshot, || false).unwrap();
-        let error = decode_frame_observed(
-            (&environment, Some(&snapshot)),
-            0,
-            1,
-            DisplayMode::Auto,
-            ColorOverrides::default(),
-            false,
-            |_| {},
-        )
-        .err()
-        .expect("selector should fail on frame 1");
-        let location = error
-            .downcast_ref::<ScriptErrorLocation>()
-            .unwrap_or_else(|| panic!("{error:#}"));
-        assert_eq!(location.line, 5);
-        assert_eq!(location.snapshot, snapshot);
-        assert!(format!("{error:#}").contains("selector failure"));
-    }
-
-    #[test]
-    fn traceback_location_uses_innermost_owned_frame_only() {
-        let snapshot = ScriptSnapshot {
-            path: PathBuf::from("/tmp/own.vpy"),
-            source: "first\nsecond\nthird".into(),
-        };
-        let traceback = "Traceback (most recent call last):\n  File \"/tmp/own.vpy\", line 1, in <module>\n  File \"/tmp/own.vpy\", line 3, in run\n  File \"/tmp/helper.py\", line 5, in fail";
-        assert_eq!(traceback_line(traceback, &snapshot), Some(3));
-        assert_eq!(
-            traceback_line("  File \"/tmp/other/own.vpy\", line 1, in run", &snapshot),
-            None
-        );
-        assert_eq!(
-            traceback_line("  File \"/tmp/own.vpy\", line 9, in run", &snapshot),
-            None
-        );
-    }
-
-    #[test]
-    fn cancelled_queued_preview_does_not_initialize_runtime_or_write_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let snapshot = ScriptSnapshot {
-            source: "raise Exception('must not execute')".into(),
-            path: directory.path().join("test.vpy"),
-        };
-        let error = evaluate(&snapshot, || true).unwrap_err().to_string();
-        assert!(error.contains("cancelled"));
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn absent_runtime_returns_actionable_error_without_panicking() {
-        if API::get().is_some() {
-            return;
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let snapshot = ScriptSnapshot {
-            source: String::new(),
-            path: directory.path().join("test.vpy"),
-        };
-        let error = evaluate(&snapshot, || false).unwrap_err().to_string();
-        assert!(error.contains("VSSCRIPT_PATH"));
-    }
-
-    #[test]
-    fn variable_fps_uses_playback_fallback() {
-        let info = OutputInfo {
-            index: 0,
-            width: 0,
-            height: 0,
-            frames: 1,
-            fps_num: 0,
-            fps_den: 0,
-            format: String::new(),
-        };
-        assert_eq!(info.fps(), 24.);
-    }
-}
+mod tests;

@@ -18,10 +18,36 @@ fn inherited(key: &str) -> Option<std::ffi::OsString> {
 
 /// Resolve runtime environment before GUI, worker, or Python initialization.
 pub fn prepare_launch() -> anyhow::Result<()> {
-    use std::{env, os::unix::process::CommandExt, process::Command};
+    match relaunch_command()? {
+        Some(command) => relaunch(command),
+        None => Ok(()),
+    }
+}
+
+/// Replace this process in place. `exec` keeps the PID, which is what marks
+/// the relaunched process as already prepared.
+#[cfg(unix)]
+fn relaunch(mut command: std::process::Command) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+    Err(command.exec().into())
+}
+
+/// No in-place exec here. A spawned child gets a new PID, so the PID-based
+/// prepared marker would relaunch forever; keep the launch environment instead.
+#[cfg(not(unix))]
+fn relaunch(_: std::process::Command) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "saved VapourSynth runtime settings are not supported on this platform yet; using the launch environment"
+    )
+}
+
+/// The command that relaunches vside with the saved runtime profile applied,
+/// or `None` when the current process environment can be used as is.
+fn relaunch_command() -> anyhow::Result<Option<std::process::Command>> {
+    use std::{env, process::Command};
     let pid = std::process::id().to_string();
     if env::var(PREPARED).as_deref() == Ok(pid.as_str()) {
-        return Ok(());
+        return Ok(None);
     }
     let mut command = Command::new(env::current_exe()?);
     let profile =
@@ -31,7 +57,7 @@ pub fn prepare_launch() -> anyhow::Result<()> {
             Profile::load()?
         };
     if !profile.configure(&mut command)? {
-        return Ok(());
+        return Ok(None);
     }
     for key in KEYS {
         let original = format!("VSIDE_ORIGINAL_{key}");
@@ -41,11 +67,8 @@ pub fn prepare_launch() -> anyhow::Result<()> {
             command.env_remove(original);
         }
     }
-    Err(command
-        .args(env::args_os().skip(1))
-        .env(PREPARED, pid)
-        .exec()
-        .into())
+    command.args(env::args_os().skip(1)).env(PREPARED, pid);
+    Ok(Some(command))
 }
 
 fn automatic_library() -> Option<std::path::PathBuf> {

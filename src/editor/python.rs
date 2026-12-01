@@ -193,6 +193,10 @@ pub(super) fn completion_node<'tree>(
                 if child.kind() != "string_start" || child.start_byte() >= offset {
                     return false;
                 }
+                // Caret inside a prefixed opener (`f|"`, `r|b"`): part of the string.
+                if child.end_byte() > offset {
+                    return true;
+                }
                 let quote = &source[child.byte_range()];
                 quote.ends_with("\"\"\"")
                     || quote.ends_with("'''")
@@ -254,6 +258,26 @@ fn collect_errors(node: Node<'_>, diagnostics: &mut Vec<SyntaxDiagnostic>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caret_inside_a_prefixed_string_opener_offers_no_completion() {
+        // Typing `f` before an existing quote put the caret between the prefix
+        // and the quote, and the open-quote check sliced backwards and panicked.
+        let mut parser = PythonAnalyzer::new();
+        for (source, offset) in [
+            ("x = f\"abc", 5),
+            ("print(f\"abc", 7),
+            ("x = rb\"abc", 5),
+            ("x = rb\"abc", 6),
+            ("y = 1\nx = f\"", 11),
+        ] {
+            assert!(
+                !parser.allows_completion(source, offset),
+                "{source:?} at {offset}"
+            );
+        }
+        assert!(parser.allows_completion("x = f", 5));
+    }
 
     #[test]
     fn detects_block_indent_without_counting_alignment_or_multiline_strings() {

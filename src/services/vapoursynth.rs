@@ -61,20 +61,34 @@ pub(crate) type MethodParameter = (String, String, Option<String>);
 type MemberMap = std::collections::BTreeMap<String, bool>;
 type MethodMap = std::collections::HashMap<String, Vec<MethodParameter>>;
 type ObjectProbe = (String, MemberMap, MethodMap);
-type ProbeCatalog = (
-    FilterCatalog,
-    MemberMap,
-    MemberMap,
-    std::collections::HashSet<String>,
-    MethodMap,
-    MemberMap,
-    MethodMap,
-    std::collections::HashMap<String, (String, String, bool, bool)>,
-    MethodMap,
-    MemberMap,
-    MethodMap,
-    Vec<ObjectProbe>,
-);
+
+/// Keyed probe result. Several fields share a type, so names (not positions)
+/// keep the Python producer and this consumer from silently swapping them.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeCatalog {
+    plugins: FilterCatalog,
+    module_members: MemberMap,
+    module_methods: MethodMap,
+    video_members: MemberMap,
+    video_methods: MethodMap,
+    video_filters: std::collections::HashSet<String>,
+    audio_members: MemberMap,
+    audio_methods: MethodMap,
+    filter_info: std::collections::HashMap<String, ProbeFilterInfo>,
+    core_members: MemberMap,
+    core_methods: MethodMap,
+    objects: Vec<ObjectProbe>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeFilterInfo {
+    returns: String,
+    doc: String,
+    accepts_video_receiver: bool,
+    accepts_audio_receiver: bool,
+}
 
 pub(crate) fn discover_filters() -> Result<(FilterCatalog, VideoNodeCatalog)> {
     let _guard = EVALUATION
@@ -105,30 +119,32 @@ def _methods(cls):
         except (TypeError, ValueError):
             pass
     return result
-_vside_catalog = _json.dumps([
-    {ns: {f.name: f.signature for f in funcs} for ns, funcs in _plugins},
-    {name: callable(getattr(_vs, name)) for name in dir(_vs) if not name.startswith('_')},
-    {name: callable(getattr(_vs.VideoNode, name))
-     for name in dir(_vs.VideoNode) if not name.startswith('_')},
-    [f'core.{ns}.{f.name}' for ns, funcs in _plugins for f in funcs
-     if f.return_signature.rstrip(';').split(':')[1:2] == ['vnode']
-     and ';' not in f.return_signature.rstrip(';')],
-    _methods(_vs.VideoNode),
-    _members(_vs.AudioNode),
-    _methods(_vs.AudioNode),
-    {f'core.{ns}.{f.name}': [f.return_signature, (_inspect.getdoc(f) or '')[:2048],
-                            f.signature.split(';', 1)[0].split(':')[1:2] in (['vnode'], ['vnode[]']),
-                            f.signature.split(';', 1)[0].split(':')[1:2] in (['anode'], ['anode[]'])]
-     for ns, funcs in _plugins for f in funcs},
-    _methods(_vs),
-    _members(_vs.Core),
-    _methods(_vs.Core),
-    [(name, _members(cls), _methods(cls))
-     for name, cls in vars(_vs).items() if name in ('VideoFrame', 'AudioFrame', 'VideoFormat', 'FrameProps')
-     and isinstance(cls, type)]
-    + [(name, {member: False for member in cls.__members__}, {})
-       for name, cls in vars(_vs).items() if not name.startswith('_') and isinstance(cls, _enum.EnumMeta)],
-]).encode('utf-8')
+_vside_catalog = _json.dumps({
+    'plugins': {ns: {f.name: f.signature for f in funcs} for ns, funcs in _plugins},
+    'module_members': {name: callable(getattr(_vs, name)) for name in dir(_vs) if not name.startswith('_')},
+    'module_methods': _methods(_vs),
+    'video_members': {name: callable(getattr(_vs.VideoNode, name))
+                      for name in dir(_vs.VideoNode) if not name.startswith('_')},
+    'video_methods': _methods(_vs.VideoNode),
+    'video_filters': [f'core.{ns}.{f.name}' for ns, funcs in _plugins for f in funcs
+                      if f.return_signature.rstrip(';').split(':')[1:2] == ['vnode']
+                      and ';' not in f.return_signature.rstrip(';')],
+    'audio_members': _members(_vs.AudioNode),
+    'audio_methods': _methods(_vs.AudioNode),
+    'filter_info': {f'core.{ns}.{f.name}': {
+        'returns': f.return_signature,
+        'doc': (_inspect.getdoc(f) or '')[:2048],
+        'accepts_video_receiver': f.signature.split(';', 1)[0].split(':')[1:2] in (['vnode'], ['vnode[]']),
+        'accepts_audio_receiver': f.signature.split(';', 1)[0].split(':')[1:2] in (['anode'], ['anode[]']),
+    } for ns, funcs in _plugins for f in funcs},
+    'core_members': _members(_vs.Core),
+    'core_methods': _methods(_vs.Core),
+    'objects': [(name, _members(cls), _methods(cls))
+                for name, cls in vars(_vs).items() if name in ('VideoFrame', 'AudioFrame', 'VideoFormat', 'FrameProps')
+                and isinstance(cls, type)]
+               + [(name, {member: False for member in cls.__members__}, {})
+                  for name, cls in vars(_vs).items() if not name.startswith('_') and isinstance(cls, _enum.EnumMeta)],
+}).encode('utf-8')
 "#,
     )?;
     let mut variables = OwnedMap::new(api);
@@ -138,48 +154,36 @@ _vside_catalog = _json.dumps([
         bytes.len() <= 1024 * 1024,
         "VapourSynth catalog exceeds size limit"
     );
-    let (
-        plugins,
-        module_members,
-        members,
-        filters,
-        methods,
-        audio_members,
-        audio_methods,
-        info,
-        module_methods,
-        core_members,
-        core_methods,
-        objects,
-    ): ProbeCatalog = serde_json::from_slice(bytes)?;
-    let filter_info = info
+    let catalog: ProbeCatalog =
+        serde_json::from_slice(bytes).context("Malformed VapourSynth catalog")?;
+    let filter_info = catalog
+        .filter_info
         .into_iter()
-        .map(
-            |(name, (returns, doc, accepts_video_receiver, accepts_audio_receiver))| {
-                (
-                    name,
-                    RuntimeFilterInfo {
-                        returns,
-                        accepts_video_receiver,
-                        accepts_audio_receiver,
-                        doc: (!doc.is_empty()).then_some(doc),
-                    },
-                )
-            },
-        )
+        .map(|(name, info)| {
+            (
+                name,
+                RuntimeFilterInfo {
+                    returns: info.returns,
+                    accepts_video_receiver: info.accepts_video_receiver,
+                    accepts_audio_receiver: info.accepts_audio_receiver,
+                    doc: (!info.doc.is_empty()).then_some(info.doc),
+                },
+            )
+        })
         .collect();
     Ok((
-        plugins,
+        catalog.plugins,
         VideoNodeCatalog {
-            methods,
-            audio_methods,
-            audio_members,
+            methods: catalog.video_methods,
+            audio_methods: catalog.audio_methods,
+            audio_members: catalog.audio_members,
             filter_info,
-            module_members,
-            module_methods,
-            core_members,
-            core_methods,
-            objects: objects
+            module_members: catalog.module_members,
+            module_methods: catalog.module_methods,
+            core_members: catalog.core_members,
+            core_methods: catalog.core_methods,
+            objects: catalog
+                .objects
                 .into_iter()
                 .map(|(name, members, methods)| InspectableObject {
                     name,
@@ -187,8 +191,8 @@ _vside_catalog = _json.dumps([
                     methods,
                 })
                 .collect(),
-            members,
-            filters,
+            members: catalog.video_members,
+            filters: catalog.video_filters,
             ..Default::default()
         },
     ))

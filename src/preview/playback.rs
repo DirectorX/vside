@@ -134,3 +134,96 @@ impl Preview {
         }
     }
 }
+
+impl Preview {
+    pub(super) fn stop(&mut self) {
+        self.playing = false;
+        self.playback_due = false;
+        self.playback_clock = None;
+        self.playback = None;
+    }
+
+    pub(super) fn advance_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.playing {
+            self.playback_due = false;
+            return false;
+        }
+        if (self.display_mode == DisplayMode::DoviCore && !self.dovi_playback)
+            || (self.display_mode != DisplayMode::DoviCore
+                && !self.automatic_dovi()
+                && self
+                    .precision
+                    .as_ref()
+                    .is_some_and(|p| p.dovi_reconstructed()))
+        {
+            self.stop();
+            return false;
+        }
+        if self.busy {
+            // Coalesce elapsed ticks, then continue as soon as this frame
+            // finishes instead of losing another complete timer interval.
+            self.playback_due = true;
+            return true;
+        }
+        self.playback_due = false;
+        if self
+            .info()
+            .is_none_or(|info| self.desired + 1 >= info.frames)
+        {
+            self.playing = false;
+            self.playback_clock = None;
+            cx.notify();
+            return false;
+        }
+        let next = if self.playback_catch_up {
+            let Some(clock) = self.playback_clock.as_ref() else {
+                self.stop();
+                return false;
+            };
+            let last = self.info().unwrap().frames.saturating_sub(1);
+            let Some(target) = clock.target(self.desired, last) else {
+                return true;
+            };
+            target
+        } else {
+            self.desired + 1
+        };
+        self.seek(next, window, cx);
+        true
+    }
+
+    pub(super) fn play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_play() {
+            return;
+        }
+        if self.playing {
+            self.stop();
+            cx.notify();
+            return;
+        }
+        let Some(info) = self.info().cloned() else {
+            return;
+        };
+        let duration = Duration::from_secs_f64(1. / info.fps().clamp(1., 240.));
+        if self.desired + 1 >= info.frames {
+            self.seek(0, window, cx);
+        }
+        self.playback_clock = self
+            .playback_catch_up
+            .then(|| playback::Clock::new(self.desired, &info));
+        self.playing = true;
+        self.playback = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let delay = cx.background_executor().timer(duration);
+                delay.await;
+                let keep_playing = this
+                    .update_in(cx, |this, window, cx| this.advance_playback(window, cx))
+                    .unwrap_or(false);
+                if !keep_playing {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+}

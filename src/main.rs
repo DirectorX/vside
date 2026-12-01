@@ -104,23 +104,29 @@ fn open_recent_command(host: &DocumentHost, path: std::path::PathBuf, cx: &mut A
         });
         return;
     }
-    let loaded = path.canonicalize().and_then(|resolved| {
-        let source = std::fs::read_to_string(&resolved)?;
-        let alias = editor::opened_alias(&path, &resolved);
-        Ok((resolved, alias, source))
-    });
-    match loaded {
-        Ok((path, alias, source)) => {
-            let (handle, workspace) = document_window(host, cx);
-            _ = handle.update(cx, |_, window, cx| {
-                window.activate_window();
-                workspace.update(cx, |this, cx| {
-                    this.open_loaded_script(path, alias, source, window, cx)
+    // Same bounded, regular-file-only read as in-window opens, and never on
+    // the UI thread: a recent entry may since have become a pipe or grown huge.
+    let requested = path.clone();
+    let loaded = cx
+        .background_executor()
+        .spawn(async move { editor::load_script(&requested) });
+    let host = host.clone();
+    cx.spawn(async move |cx| {
+        let loaded = loaded.await;
+        cx.update(|cx| match loaded {
+            Ok((resolved, alias, source)) => {
+                let (handle, workspace) = document_window(&host, cx);
+                _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    workspace.update(cx, |this, cx| {
+                        this.open_loaded_script(resolved, alias, source, window, cx)
+                    });
                 });
-            });
-        }
-        Err(error) => recent::show_open_error(&path, &error, cx),
-    }
+            }
+            Err(error) => recent::show_open_error(&path, &error, cx),
+        })
+    })
+    .detach();
 }
 
 fn register_quit_handler(host: &DocumentHost, cx: &mut App) {

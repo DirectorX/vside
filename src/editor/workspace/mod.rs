@@ -553,6 +553,14 @@ impl Workspace {
         .detach();
     }
 
+    #[cfg(test)]
+    pub(crate) fn document_paths(&self) -> Vec<PathBuf> {
+        self.buffers
+            .iter()
+            .filter_map(|buffer| buffer.document.path.clone())
+            .collect()
+    }
+
     pub fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         for path in paths {
             self.queue_open(path, None);

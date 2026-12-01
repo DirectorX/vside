@@ -39,6 +39,15 @@ pub fn read_source(path: &Path) -> Result<String> {
     String::from_utf8(bytes).context("Script contains invalid UTF-8")
 }
 
+/// Resolve and read a script for a new tab, off the UI thread: the resolved
+/// path, the symlinked path it was opened through (if any), and its source.
+pub fn load_script(path: &Path) -> Result<(PathBuf, Option<PathBuf>, String)> {
+    let resolved = path.canonicalize()?;
+    let alias = opened_alias(path, &resolved);
+    let source = read_source(&resolved)?;
+    Ok((resolved, alias, source))
+}
+
 /// The opened path to keep as a document's identity when it reaches the file
 /// through a symlink. Paths with `.` or `..` are not kept: `link/..` names a
 /// different directory before and after the link is resolved.
@@ -456,6 +465,48 @@ mod tests {
         let link = directory.path().join("link.vpy");
         std::os::unix::fs::symlink(&pipe, &link).unwrap();
         assert!(read_source(&link).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_scripts_keeps_the_link_and_refuses_pipes_and_oversized_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let target = root.join("target.vpy");
+        std::fs::write(&target, "clip = 1\n").unwrap();
+        let link = root.join("link.vpy");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (resolved, alias, source) = load_script(&link).unwrap();
+        assert_eq!(resolved, target);
+        assert_eq!(alias, Some(link));
+        assert_eq!(source, "clip = 1\n");
+        assert_eq!(load_script(&target).unwrap().1, None);
+
+        let pipe = root.join("pipe.vpy");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let pipe_link = root.join("pipe-link.vpy");
+        std::os::unix::fs::symlink(&pipe, &pipe_link).unwrap();
+        // Would block forever with an unchecked read; must fail immediately.
+        assert!(load_script(&pipe).is_err());
+        assert!(load_script(&pipe_link).is_err());
+
+        let large = root.join("large.vpy");
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(DEFAULT_DISK_READ_LIMIT + 1)
+            .unwrap();
+        assert!(
+            load_script(&large)
+                .unwrap_err()
+                .to_string()
+                .contains("32 MiB")
+        );
     }
 
     #[test]

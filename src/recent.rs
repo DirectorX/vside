@@ -127,8 +127,8 @@ fn update(cx: &mut App, change: impl FnOnce(&mut Recent) -> bool) {
     }
 }
 
-pub(crate) fn show_open_error(path: &Path, error: &std::io::Error, cx: &mut App) {
-    let detail = format!("{}\n{error}", path.display());
+pub(crate) fn show_open_error(path: &Path, error: &anyhow::Error, cx: &mut App) {
+    let detail = format!("{}\n{error:#}", path.display());
     let handle = cx.active_window().or_else(|| cx.windows().first().copied());
     if let Some(handle) = handle
         && handle

@@ -327,8 +327,11 @@ fn reshape(mapping: &Mapping, input: [f64; 3]) -> [f64; 3] {
     })
 }
 type Matrix = [[f64; 3]; 3];
-fn apply(m: Matrix, v: [f64; 3]) -> [f64; 3] {
-    m.map(|r| r.into_iter().zip(v).map(|(a, b)| a * b).sum())
+// Written out: the iterator form is slow in builds without LTO.
+#[inline]
+fn apply(m: Matrix, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let row = |r: [f64; 3]| r[0] * x + r[1] * y + r[2] * z;
+    [row(m[0]), row(m[1]), row(m[2])]
 }
 fn inverse(m: Matrix) -> Result<Matrix> {
     let [[a, b, c], [d, e, f], [g, h, i]] = m;

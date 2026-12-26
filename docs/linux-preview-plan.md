@@ -62,6 +62,16 @@ Median 4K 4:2:0 reconstruction with four workers, on a synthetic gradient with n
 
 Every output pixel matched the analytic result bit for bit in all three cases on both systems. The Linux figures come from an 8-core aarch64 Debian VM and three interleaved same-binary runs, built without LTO because the release profile ran out of memory there; do not compare them directly with macOS or the shipped build. The flat frames in the windowed measurements above favored the old PQ cache, so their DV figure understates the old cost of real content. Windowed DV playback has not been remeasured, and 4K reconstruction alone still exceeds the 41.7 ms frame interval at 24 fps. The temporary benchmark was removed.
 
+Writing out the 3×3 matrix product instead of using iterators then took the same non-LTO VM build from **130–131 to 78 ms** for P5 and P8.1 polynomial, and from **219 to 190 ms** for MMR (medians of three interleaved runs, still bit-exact). The macOS release build, which uses fat LTO, did not change. Fat LTO already removes that overhead, so this step only helps builds without it.
+
+The full app could not be linked with fat LTO in the VM or in an 8 GB container, so the release-profile Linux figures come from a crate containing only the `video` module, built with the same profile and run in the same VM (medians of three interleaved runs, all bit-exact). On macOS the same crate reproduced the full app's reconstruction times within a few percent.
+
+| Mapping | Linux VM before | PQ and reshape tables | Plus matrix product |
+| --- | ---: | ---: | ---: |
+| P5 | 266 ms | 77 ms | 76 ms |
+| P8.1 polynomial | 262 ms | 76 ms | 76 ms |
+| P8.1 with order-3 MMR chroma | 275 ms | 158 ms | 160 ms |
+
 ## Native HDR brightness on the LG test display
 
 With KDE SDR brightness set to 150 nits and the manual peak override cleared, Wayland reported a 150-nit reference white and an 800-nit target. The LG advertised PQ but did not advertise a peak in EDID; 800 nits is not a panel measurement. A protocol trace confirmed Mesa tagged vside’s child surface with BT.2020 primaries and PQ transfer. Both desktop captures of the affected frame were 8-bit sRGB, so their difference cannot establish a PQ rendering error. The HDR badge now reports both compositor values. With KDE overridden to 300 nits, mpv's native PQ presentation still appeared brighter in a matched screenshot. Its Wayland image description carried a 300-nit mastering peak and light-level metadata that vside lacked. vside now signals its rendered peak via `VK_EXT_hdr_metadata` on supported drivers. A Wayland protocol trace verified the initial 300-nit description and a staged change to 600 nits. The transform itself is unchanged. A later full-window comparison isolated the residual darkening to the client frame: its black shadows blended over the PQ child through the transparent parent. With compositor-drawn decorations, two full-preview gray patches matched mpv exactly (163 and 197 in the desktop capture, previously 109 and 132). Lamp and shadow samples in the original test shot also matched within two 8-bit capture codes. The video remains below the UI so popups keep their normal stacking. Compositors that decline server decorations use SDR until the toolkit can omit its interior shadow for these windows.

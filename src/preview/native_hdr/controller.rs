@@ -98,150 +98,6 @@ pub(crate) fn active_label(source: Option<&VideoFrame>) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Controller, Ordering, PreparationSlot};
-    use core::prelude::v1::test;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn wayland_render_headroom_keeps_the_reported_peak() {
-        let target = 300. / crate::video::REFERENCE_WHITE;
-        assert_eq!(super::render_headroom(target), target);
-        assert_eq!(super::render_headroom(0.8), 1.);
-        assert_eq!(super::render_headroom(70.), 64.);
-    }
-
-    #[test]
-    fn snapshot_captures_visible_headroom_only_for_matching_source_and_mode() {
-        use crate::video::{
-            ColorMetadata, DisplayMode, SampleKind, SourceFamily, SourceFormat, VideoFrame,
-        };
-        let source = std::sync::Arc::new(
-            VideoFrame::new(
-                1,
-                1,
-                vec![[0.5; 3]],
-                SourceFormat {
-                    family: SourceFamily::Rgb,
-                    sample: SampleKind::Float,
-                    bits: 32,
-                    subsampling: (0, 0),
-                },
-                ColorMetadata::default(),
-            )
-            .unwrap(),
-        );
-        let controller = Controller::default();
-        {
-            let mut s = controller.state.borrow_mut();
-            s.source = Some(source.clone());
-            s.visible_headroom = 4.;
-            s.headroom = 8.; // Newly prepared, not yet presented.
-            s.gate
-                .observe(Some(std::sync::Arc::as_ptr(&source) as usize), true);
-            let ticket = s.gate.ticket().unwrap();
-            assert!(s.gate.present(ticket));
-        }
-        assert_eq!(
-            controller.snapshot_headroom(&source, DisplayMode::Auto),
-            Some(4.)
-        );
-        assert_eq!(
-            controller.snapshot_headroom(&source, DisplayMode::Diagnostic),
-            None
-        );
-        let other = std::sync::Arc::new(
-            VideoFrame::new(
-                1,
-                1,
-                source.rgb().to_vec(),
-                source.source.clone(),
-                source.color.clone(),
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            controller.snapshot_headroom(&other, DisplayMode::Auto),
-            None
-        );
-        controller.state.borrow_mut().gate.fail();
-        assert_eq!(
-            controller.snapshot_headroom(&source, DisplayMode::Auto),
-            None
-        );
-    }
-    #[test]
-    fn presentation_mode_changes_invalidate_old_tickets_and_transactions() {
-        let mut state = super::State::default();
-        state.gate.observe(Some(7), true);
-        let old = state.gate.ticket().unwrap();
-        assert!(state.gate.present(old));
-        state.changing = Some(99);
-        let epoch = state.mode_epoch;
-        state.set_mode(crate::video::DisplayMode::DoviCore);
-        assert_eq!(state.mode_epoch, epoch + 1);
-        assert!(state.changing.is_none());
-        assert!(!state.gate.accepts(old));
-        assert!(!state.gate.active());
-        state.set_mode(crate::video::DisplayMode::Auto);
-        assert_eq!(state.mode_epoch, epoch + 2);
-        assert!(!state.gate.accepts(old));
-        state.set_mode(crate::video::DisplayMode::Auto);
-        assert_eq!(state.mode_epoch, epoch + 2);
-    }
-    #[test]
-    fn dv_plan_rejects_untyped_rgb_before_gpu_allocation() {
-        use crate::video::{
-            ColorMetadata, ColorTag, DisplayMode, SampleKind, SourceFamily, SourceFormat,
-            VideoFrame,
-        };
-        let frame = std::sync::Arc::new(
-            VideoFrame::new(
-                1,
-                1,
-                vec![[0.5; 3]],
-                SourceFormat {
-                    family: SourceFamily::Rgb,
-                    sample: SampleKind::Float,
-                    bits: 32,
-                    subsampling: (0, 0),
-                },
-                ColorMetadata {
-                    transfer: ColorTag::Value(16),
-                    primaries: ColorTag::Value(9),
-                    range: ColorTag::Value(1),
-                    dolby_vision_present: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        );
-        let slot = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let plan = super::FramePlan {
-            id: 1,
-            epoch: 0,
-            mode: DisplayMode::DoviCore,
-            headroom: 4.,
-            renderer: None,
-            slot: slot.clone(),
-        };
-        assert!(plan.prepare(frame).unwrap().is_none());
-        assert!(!slot.load(Ordering::Acquire));
-    }
-    #[test]
-    fn refresh_cannot_release_an_older_gpu_preparation_slot() {
-        let mut controller = Controller::default();
-        let slot = controller.state.borrow().frame_slot.clone();
-        let older = PreparationSlot::acquire(slot.clone()).expect("first reservation");
-        controller.cancel_pending_frames();
-        assert!(PreparationSlot::acquire(slot.clone()).is_none());
-        assert!(slot.load(Ordering::Acquire));
-        drop(older);
-        assert!(PreparationSlot::acquire(slot).is_some());
-    }
-}
-
 #[derive(Default)]
 struct State {
     requested: bool,
@@ -904,5 +760,149 @@ impl Controller {
             .inset_0()
             .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Controller, Ordering, PreparationSlot};
+    use core::prelude::v1::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_render_headroom_keeps_the_reported_peak() {
+        let target = 300. / crate::video::REFERENCE_WHITE;
+        assert_eq!(super::render_headroom(target), target);
+        assert_eq!(super::render_headroom(0.8), 1.);
+        assert_eq!(super::render_headroom(70.), 64.);
+    }
+
+    #[test]
+    fn snapshot_captures_visible_headroom_only_for_matching_source_and_mode() {
+        use crate::video::{
+            ColorMetadata, DisplayMode, SampleKind, SourceFamily, SourceFormat, VideoFrame,
+        };
+        let source = std::sync::Arc::new(
+            VideoFrame::new(
+                1,
+                1,
+                vec![[0.5; 3]],
+                SourceFormat {
+                    family: SourceFamily::Rgb,
+                    sample: SampleKind::Float,
+                    bits: 32,
+                    subsampling: (0, 0),
+                },
+                ColorMetadata::default(),
+            )
+            .unwrap(),
+        );
+        let controller = Controller::default();
+        {
+            let mut s = controller.state.borrow_mut();
+            s.source = Some(source.clone());
+            s.visible_headroom = 4.;
+            s.headroom = 8.; // Newly prepared, not yet presented.
+            s.gate
+                .observe(Some(std::sync::Arc::as_ptr(&source) as usize), true);
+            let ticket = s.gate.ticket().unwrap();
+            assert!(s.gate.present(ticket));
+        }
+        assert_eq!(
+            controller.snapshot_headroom(&source, DisplayMode::Auto),
+            Some(4.)
+        );
+        assert_eq!(
+            controller.snapshot_headroom(&source, DisplayMode::Diagnostic),
+            None
+        );
+        let other = std::sync::Arc::new(
+            VideoFrame::new(
+                1,
+                1,
+                source.rgb().to_vec(),
+                source.source.clone(),
+                source.color.clone(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            controller.snapshot_headroom(&other, DisplayMode::Auto),
+            None
+        );
+        controller.state.borrow_mut().gate.fail();
+        assert_eq!(
+            controller.snapshot_headroom(&source, DisplayMode::Auto),
+            None
+        );
+    }
+    #[test]
+    fn presentation_mode_changes_invalidate_old_tickets_and_transactions() {
+        let mut state = super::State::default();
+        state.gate.observe(Some(7), true);
+        let old = state.gate.ticket().unwrap();
+        assert!(state.gate.present(old));
+        state.changing = Some(99);
+        let epoch = state.mode_epoch;
+        state.set_mode(crate::video::DisplayMode::DoviCore);
+        assert_eq!(state.mode_epoch, epoch + 1);
+        assert!(state.changing.is_none());
+        assert!(!state.gate.accepts(old));
+        assert!(!state.gate.active());
+        state.set_mode(crate::video::DisplayMode::Auto);
+        assert_eq!(state.mode_epoch, epoch + 2);
+        assert!(!state.gate.accepts(old));
+        state.set_mode(crate::video::DisplayMode::Auto);
+        assert_eq!(state.mode_epoch, epoch + 2);
+    }
+    #[test]
+    fn dv_plan_rejects_untyped_rgb_before_gpu_allocation() {
+        use crate::video::{
+            ColorMetadata, ColorTag, DisplayMode, SampleKind, SourceFamily, SourceFormat,
+            VideoFrame,
+        };
+        let frame = std::sync::Arc::new(
+            VideoFrame::new(
+                1,
+                1,
+                vec![[0.5; 3]],
+                SourceFormat {
+                    family: SourceFamily::Rgb,
+                    sample: SampleKind::Float,
+                    bits: 32,
+                    subsampling: (0, 0),
+                },
+                ColorMetadata {
+                    transfer: ColorTag::Value(16),
+                    primaries: ColorTag::Value(9),
+                    range: ColorTag::Value(1),
+                    dolby_vision_present: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let slot = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let plan = super::FramePlan {
+            id: 1,
+            epoch: 0,
+            mode: DisplayMode::DoviCore,
+            headroom: 4.,
+            renderer: None,
+            slot: slot.clone(),
+        };
+        assert!(plan.prepare(frame).unwrap().is_none());
+        assert!(!slot.load(Ordering::Acquire));
+    }
+    #[test]
+    fn refresh_cannot_release_an_older_gpu_preparation_slot() {
+        let mut controller = Controller::default();
+        let slot = controller.state.borrow().frame_slot.clone();
+        let older = PreparationSlot::acquire(slot.clone()).expect("first reservation");
+        controller.cancel_pending_frames();
+        assert!(PreparationSlot::acquire(slot.clone()).is_none());
+        assert!(slot.load(Ordering::Acquire));
+        drop(older);
+        assert!(PreparationSlot::acquire(slot).is_some());
     }
 }

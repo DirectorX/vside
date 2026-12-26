@@ -59,7 +59,7 @@ fn integer_ramps_keep_10_12_16_bit_levels_and_source_is_unchanged() {
         let before: Vec<_> = f.rgb().iter().map(|p| p.map(f32::to_bits)).collect();
         let path = directory.path().join(format!("ramp-{bits}.png"));
         assert_eq!(f.snapshot_extension(), "png");
-        f.save_snapshot(&path).unwrap();
+        f.save_snapshot(&path, None).unwrap();
         let decoded = png(&path);
         assert_eq!(decoded.depth, png::BitDepth::Sixteen);
         let mut levels = BTreeSet::new();
@@ -88,7 +88,7 @@ fn png_preserves_rgb_order_and_known_color_tags_without_guessing() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("color.png");
     let mut f = frame(8, SampleKind::Integer, vec![[1., 0.5, 0.]]);
-    f.save_snapshot(&path).unwrap();
+    f.save_snapshot(&path, None).unwrap();
     let decoded = png(&path);
     assert_eq!(decoded.depth, png::BitDepth::Eight);
     assert_eq!(decoded.bytes, [255, 128, 0]);
@@ -109,7 +109,7 @@ fn png_preserves_rgb_order_and_known_color_tags_without_guessing() {
     f.color.transfer = ColorTag::Value(16);
     f.color.matrix = ColorTag::Value(9);
     f.color.range = ColorTag::Value(0);
-    f.save_snapshot(&path).unwrap();
+    f.save_snapshot(&path, None).unwrap();
     let decoded = png(&path);
     let cicp = decoded.cicp.unwrap();
     assert_eq!(decoded.depth, png::BitDepth::Sixteen);
@@ -124,7 +124,7 @@ fn png_preserves_rgb_order_and_known_color_tags_without_guessing() {
         (9, 16, 0, true)
     );
     f.color.primaries = ColorTag::Missing;
-    f.save_snapshot(&path).unwrap();
+    f.save_snapshot(&path, None).unwrap();
     let decoded = png(&path);
     assert!(
         decoded.cicp.is_none() && !decoded.srgb,
@@ -144,7 +144,7 @@ fn float_tiff_roundtrips_bits_excursions_and_nonfinite_without_quantization() {
         ],
     );
     assert_eq!(f.snapshot_extension(), "tiff");
-    f.save_snapshot(&path).unwrap();
+    f.save_snapshot(&path, None).unwrap();
     let mut decoder =
         tiff::decoder::Decoder::new(BufReader::new(File::open(&path).unwrap())).unwrap();
     assert_eq!(decoder.dimensions().unwrap(), (2, 1));
@@ -182,14 +182,14 @@ fn lossy_extension_and_validation_failures_leave_existing_files_intact() {
     std::fs::write(&path, b"keep original").unwrap();
     let f = frame(32, SampleKind::Float, vec![[0.50001; 3]]);
     assert!(
-        f.save_snapshot(&path)
+        f.save_snapshot(&path, None)
             .unwrap_err()
             .to_string()
             .contains(".tiff")
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"keep original");
     assert!(
-        f.save_snapshot(&directory.path().join("wrong.jpg"))
+        f.save_snapshot(&directory.path().join("wrong.jpg"), None)
             .is_err()
     );
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
@@ -226,7 +226,7 @@ fn preview_overrides_never_become_source_color_tags_or_sample_changed_export() {
     .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("original.png");
-    f.save_snapshot(&path).unwrap();
+    f.save_snapshot(&path, None).unwrap();
     let saved = png(&path);
     let codes = saved.cicp.unwrap();
     assert_eq!((codes.color_primaries, codes.transfer_function), (1, 13));
@@ -249,7 +249,7 @@ fn preview_overrides_never_become_source_color_tags_or_sample_changed_export() {
     )
     .unwrap();
     assert!(!f.source_export_available());
-    assert!(f.save_snapshot(&path).is_err());
+    assert!(f.save_snapshot(&path, None).is_err());
     assert_eq!(png(&path).bytes, [64, 128, 191]);
     let mapped = crate::video::present(
         &f,
@@ -347,7 +347,7 @@ fn reconstructed_dv_saves_preview_without_becoming_an_original_source_export() {
     let directory = tempfile::tempdir().unwrap();
     for extension in ["png", "tiff"] {
         assert!(
-            f.save_snapshot(&directory.path().join(format!("dv.{extension}")))
+            f.save_snapshot(&directory.path().join(format!("dv.{extension}")), None)
                 .is_err()
         );
     }

@@ -94,7 +94,7 @@ impl<'a> Pipeline<'a> {
             },
             hdr: matches!(
                 reference.presentation.encoding,
-                Encoding::Pq | Encoding::Hlg | Encoding::DoviCore
+                Encoding::Pq | Encoding::Hlg | Encoding::DoviCore(_)
             ),
         })
     }

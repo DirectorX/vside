@@ -129,7 +129,7 @@ fn paired_fel_camera_uses_composed_pixels_and_keeps_source_export_refusal() {
         for extension in ["png", "tiff"] {
             assert!(
                 positive
-                    .save_snapshot(&directory.path().join(format!("source.{extension}")))
+                    .save_snapshot(&directory.path().join(format!("source.{extension}")), None)
                     .is_err()
             );
         }
@@ -221,12 +221,10 @@ fn matched_nonzero_enhancement_changes_signal_before_color_conversion() {
     let rpu = fel_rpu();
     let map = mapping(&rpu);
     assert!(!map.canonical_mel);
-    assert!(
-        Arc::new(codes(&rpu, 512))
-            .reconstruct()
-            .unwrap_err()
-            .to_string()
-            .contains("no BL-only fallback")
+    let unpaired = Arc::new(codes(&rpu, 512)).reconstruct().unwrap();
+    assert_eq!(
+        unpaired.dovi_fidelity(),
+        Some(DoviFidelity::MissingEnhancement)
     );
     let base = codes(&rpu, 512);
     let extra = Arc::new(codes(&rpu, 513));

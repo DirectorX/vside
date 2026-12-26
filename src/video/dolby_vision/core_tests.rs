@@ -205,8 +205,8 @@ fn generated_single_layer_cores_match_pinned_syntax_oracle() {
             &inspection,
             Inspection::Header { body: Ok(_), .. }
         ));
-        assert!(inspection.describe().contains("UNAPPLIED"));
-        assert!(inspection.describe().contains("NOT validated/applied"));
+        assert!(inspection.describe(false).contains("UNAPPLIED"));
+        assert!(inspection.describe(false).contains("NOT validated/applied"));
     }
 }
 #[test]
@@ -265,5 +265,5 @@ fn interpolation_and_reference_dependencies_are_explicit_not_panics_or_reuse() {
     rpu.rpu_data_mapping = None;
     let body = core(&rpu.write_rpu().unwrap()).unwrap();
     assert!(body.mapping.is_none());
-    assert!(body.describe().contains("unresolved"));
+    assert!(body.describe(false).contains("unresolved"));
 }

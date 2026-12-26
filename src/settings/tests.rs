@@ -245,6 +245,7 @@ fn preferences_persist_and_missing_keys_keep_defaults() {
         indent_width: 2,
         catch_up: true,
         auto_hdr: false,
+        approximate_dovi: false,
     };
     prefs.save(&path).unwrap();
     assert_eq!(Preferences::load(&path).unwrap(), prefs);

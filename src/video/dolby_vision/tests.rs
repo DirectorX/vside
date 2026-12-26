@@ -23,7 +23,7 @@ fn core_rejections_are_actionable_bounded_and_never_echo_payload_or_property_nam
         let rejection = invalid.core_rejection().unwrap();
         assert!(rejection.contains(reason));
         assert!(rejection.len() < 256);
-        assert!(invalid.describe().contains(reason));
+        assert!(invalid.describe(false).contains(reason));
         let body = Inspection::Header {
             property: "DO_NOT_ECHO_EDITABLE_PROPERTY".repeat(2048),
             header: parse(&fixture(8, true, false)).unwrap(),
@@ -272,7 +272,7 @@ fn bounded_header_hints_preserve_unapplied_and_unknown_container_provenance() {
         assert_eq!(parse(&nal).unwrap().profile_hint, profile);
         let mut props = BTreeMap::new();
         props.insert("DolbyVisionRPU".into(), MetadataValue::Data(raw));
-        let text = inspect(&props, true).describe();
+        let text = inspect(&props, true).describe(false);
         assert!(text.contains("NOT validated/applied"));
         assert!(text.contains("CCID"));
         assert!(text.contains("script-editable"));

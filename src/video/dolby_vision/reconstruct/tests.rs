@@ -1,4 +1,5 @@
 mod chroma;
+mod fidelity;
 mod mel;
 mod ownership;
 use super::*;

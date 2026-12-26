@@ -80,6 +80,50 @@ impl Error {
         }
     }
 }
+/// What a successful reconstruction actually applied. Decided once, where the
+/// pixels are made, and carried with them; every label is derived from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DoviFidelity {
+    /// Everything this frame's RPU asks of the composer was applied. This says
+    /// nothing about display trims, calibration or Dolby certification.
+    Complete,
+    /// The RPU declares an enhancement-layer residual that was not supplied.
+    MissingEnhancement,
+}
+impl DoviFidelity {
+    pub(crate) const fn badge(self, native_hdr: bool) -> &'static str {
+        match (self, native_hdr) {
+            (Self::Complete, true) => "DV · HDR",
+            (Self::Complete, false) => "DV · SDR",
+            (Self::MissingEnhancement, true) => "DV · approximate · HDR",
+            (Self::MissingEnhancement, false) => "DV · approximate · SDR",
+        }
+    }
+    pub(crate) const fn summary(self) -> &'static str {
+        match self {
+            Self::Complete => "Reconstructed",
+            Self::MissingEnhancement => "Approximate · enhancement layer missing",
+        }
+    }
+    /// Longer explanation, only when something was left out.
+    pub(crate) const fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Complete => None,
+            Self::MissingEnhancement => Some(
+                "Approximate: this frame needs an enhancement layer that was not supplied. Dolby Vision mapping was applied to the base layer only; fine detail and color can differ from the full picture.",
+            ),
+        }
+    }
+    /// Embedded in saved previews so the image stays identifiable.
+    pub(crate) const fn snapshot_note(self) -> &'static str {
+        match self {
+            Self::Complete => "vside preview; Dolby Vision reconstructed",
+            Self::MissingEnhancement => {
+                "vside preview; Dolby Vision APPROXIMATE: enhancement layer missing, base layer only"
+            }
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Inspection {
     NotObserved,
@@ -97,9 +141,6 @@ impl Inspection {
     // Bounded rejection text only: never include editable property names, binary
     // payloads or potentially lengthy successfully decoded coefficient tables.
     pub(crate) fn core_rejection(&self) -> Option<String> {
-        self.reconstruction_rejection(false)
-    }
-    pub(crate) fn reconstruction_rejection(&self, has_enhancement: bool) -> Option<String> {
         match self {
             Self::NotObserved => {
                 Some("No recognized RPU byte payload on this frame; no metadata inherited".into())
@@ -124,15 +165,11 @@ impl Inspection {
                 "RPU header/CRC parsed but mapping/DM body rejected ({error:?}): {}",
                 error.explanation()
             )),
-            Self::Header { body: Ok(body), .. }
-                if !has_enhancement && body.mapping.as_ref().is_some_and(|m| m.nlq.is_some() && !m.canonical_mel) =>
-            {
-                Some("Noncanonical residual requires matching enhancement planes; no BL-only fallback".into())
-            }
             Self::Header { body: Ok(_), .. } => None,
         }
     }
-    pub fn describe(&self) -> String {
+    /// `applied` states whether the owning frame's pixels used these facts.
+    pub fn describe(&self, applied: bool) -> String {
         match self {
             Self::NotObserved => {
                 "No RPU payload observed; this does not exclude Dolby Vision.".into()
@@ -165,7 +202,7 @@ impl Inspection {
                 h.previous_mapping_id,
                 h.dm_present,
                 match body {
-                    Ok(body) => body.describe(),
+                    Ok(body) => body.describe(applied),
                     Err(error) => format!(
                         "Mapping/DM body NOT validated/applied ({error:?}: {}).",
                         error.explanation()

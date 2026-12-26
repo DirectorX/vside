@@ -35,6 +35,12 @@ impl LinearDeadzone {
         self.offset == 0 && self.coefficients == [1 << self.denominator, 0, 0]
     }
 
+    /// Whether some enhancement code would change the prediction. Evaluated for
+    /// every 10-bit code; an unsupported result counts as a possible change.
+    pub(crate) fn contributes(self) -> bool {
+        (0..=1023).any(|sample| self.residual(sample) != Ok(0))
+    }
+
     #[cfg(test)]
     pub(crate) fn encoding(self) -> (u16, u8, [u32; 3]) {
         (self.offset, self.denominator, self.coefficients)

@@ -24,6 +24,33 @@ fn activity_spinner(notice: &'static str) -> AnyElement {
 }
 
 impl Preview {
+    /// Badge text and hover explanation for the displayed frame.
+    pub(super) fn color_status(
+        &self,
+        native_active: bool,
+        native_notice: &str,
+    ) -> Option<(&'static str, String)> {
+        let frame = self.precision.as_ref()?;
+        if native_active {
+            let label = frame.dovi_fidelity().map_or("HDR", |f| f.badge(true));
+            return Some((label, native_notice.to_owned()));
+        }
+        let Some(presentation) = self.presentation else {
+            return Some(("Diagnostic", frame.color.display_notice().into()));
+        };
+        let mut notice = presentation.describe(&frame.color);
+        if presentation.is_diagnostic() {
+            return Some(("Diagnostic", notice));
+        }
+        if self.native.requested() && presentation.is_hdr_source() {
+            notice = format!(
+                "Showing HDR source in SDR.\n{notice}\n{native_notice}\nSee Display settings for Native HDR."
+            );
+        }
+        let label = presentation.badge(&frame.color);
+        Some((label.strip_suffix(" · Display P3").unwrap_or(label), notice))
+    }
+
     pub(super) fn status_bar(
         &self,
         native_active: bool,
@@ -93,37 +120,11 @@ impl Preview {
             .when(info.is_none(), |row| row.child("No frame"))
             .tooltip(move |window, cx| Tooltip::new(provenance.clone()).build(window, cx));
 
-        let color = self.precision.as_ref().map(|frame| {
-            let diagnostic = !native_active && self.presentation.is_none_or(|p| p.is_diagnostic());
-            let fallback = !native_active
-                && self.native.requested()
-                && self.presentation.is_some_and(Presentation::is_hdr_source);
-            let label = if native_active {
-                if frame.dovi_reconstructed() {
-                    "DV · HDR"
-                } else {
-                    "HDR"
-                }
-            } else if diagnostic {
-                "Diagnostic"
-            } else if fallback {
-                "PQ → SDR"
-            } else {
-                let label = self
-                    .presentation
-                    .map(|p| p.badge(&frame.color))
-                    .unwrap_or("Diagnostic");
-                label.strip_suffix(" · Display P3").unwrap_or(label)
-            };
-            let notice = if native_active {
-                native_notice.to_owned()
-            } else if fallback {
-                format!("Showing HDR source in SDR.\n{native_notice}\nSee Display settings for Native HDR.")
-            } else {
-                self.presentation
-                    .map(|p| p.describe(&frame.color))
-                    .unwrap_or_else(|| frame.color.display_notice().into())
-            };
+        let fallback = !native_active
+            && self.native.requested()
+            && self.presentation.is_some_and(Presentation::is_hdr_source);
+        let color = self.color_status(native_active, native_notice);
+        let color = color.map(|(label, notice)| {
             div()
                 .id("preview-color-mode")
                 .test_support()
@@ -132,7 +133,11 @@ impl Preview {
                 .text_color(cx.theme().foreground)
                 .child(
                     div()
-                        .id(if fallback { "preview-sdr-fallback" } else { "preview-color-label" })
+                        .id(if fallback {
+                            "preview-sdr-fallback"
+                        } else {
+                            "preview-color-label"
+                        })
                         .test_support()
                         .child(label),
                 )

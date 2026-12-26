@@ -18,10 +18,12 @@ impl Preview {
         let mode = self.display_mode;
         let overrides = self.color_overrides.clone();
         let previous_outputs = self.outputs.clone();
+        let approximate_dovi = crate::settings::Preferences::current(cx).approximate_dovi;
         self.focus.focus(window, cx);
         self.load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                let (session, outputs) = RuntimeSession::open((*snapshot).clone()).await?;
+                let (session, outputs) =
+                    RuntimeSession::open((*snapshot).clone(), approximate_dovi).await?;
                 let output = outputs
                     .iter()
                     .position(|info| Some(info.index) == preferred)

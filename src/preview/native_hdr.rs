@@ -74,6 +74,8 @@ mod vulkan_hdr_metadata;
 mod wgpu_renderer;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use controller::Controller;
+#[cfg(test)]
+pub(super) use controller::active_label;
 
 /// DV motion requires a separate per-preview user opt-in. Streaming frames
 /// are prepared by the joined source pipeline, never by paused-frame warmup.

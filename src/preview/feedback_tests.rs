@@ -3,6 +3,7 @@ mod cadence;
 mod canvas;
 mod color_overrides;
 mod controls;
+mod dovi_labels;
 mod error_panel;
 mod frame_controls;
 mod frame_properties;

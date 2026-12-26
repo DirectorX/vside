@@ -36,7 +36,7 @@ async fn paired_mmr_session_requires_transport_after_detection_until_reload(
         &zero,
         true,
     );
-    let (session, _) = RuntimeSession::open(snapshot.clone()).await.unwrap();
+    let (session, _) = RuntimeSession::open(snapshot.clone(), true).await.unwrap();
     let held = session.source_frame(7, 0, DisplayMode::Auto).await.unwrap();
     let before = held.precision.rgb().to_vec();
     let error = session
@@ -57,6 +57,7 @@ async fn paired_mmr_session_requires_transport_after_detection_until_reload(
             .is_ok()
     );
     assert!(session.source_frame(7, 1, DisplayMode::Auto).await.is_err());
+    assert_eq!(held.precision.dovi_fidelity(), Some(DoviFidelity::Complete));
     assert!(
         session
             .source_frame(7, 2, DisplayMode::Auto)
@@ -75,7 +76,7 @@ async fn paired_mmr_session_requires_transport_after_detection_until_reload(
             .dovi_reconstructed()
     );
     drop(session);
-    let (reloaded, _) = RuntimeSession::open(snapshot).await.unwrap();
+    let (reloaded, _) = RuntimeSession::open(snapshot, true).await.unwrap();
     assert!(
         reloaded
             .source_frame(7, 1, DisplayMode::Auto)
@@ -85,6 +86,59 @@ async fn paired_mmr_session_requires_transport_after_detection_until_reload(
             .dovi_reconstructed()
     );
     assert_eq!(held.precision.rgb(), before);
+}
+
+#[gpui_kit::test]
+#[ignore = "Requires installed VSScript/stdlib; approximate policy, no plugin/media/window"]
+async fn unpaired_fel_is_approximate_by_default_and_an_error_in_strict_sessions(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let rpu = paired_mmr(3);
+    let mut canonical = rpu.clone();
+    canonical.convert_with_mode(ConversionMode::ToMel).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let data = hex(&rpu);
+    let script = |fault| {
+        make_script(
+            directory.path(),
+            fault,
+            &data,
+            &data,
+            &hex(&canonical),
+            true,
+        )
+    };
+    // Frame 1 is MEL: it needs no enhancement pixels, so it stays complete.
+    for approximate in [true, false] {
+        let (session, _) = RuntimeSession::open(script("absent"), approximate)
+            .await
+            .unwrap();
+        for (number, missing) in [(0, true), (1, false), (2, true), (0, true)] {
+            let frame = session.source_frame(7, number, DisplayMode::Auto).await;
+            if missing && !approximate {
+                let error = frame.err().unwrap().to_string();
+                assert!(error.contains("turned off in Settings"), "{error}");
+                continue;
+            }
+            let expected = if missing {
+                DoviFidelity::MissingEnhancement
+            } else {
+                DoviFidelity::Complete
+            };
+            assert_eq!(frame.unwrap().precision.dovi_fidelity(), Some(expected));
+        }
+        let (paired, _) = RuntimeSession::open(script("valid"), approximate)
+            .await
+            .unwrap();
+        for number in 0..4 {
+            let frame = paired.source_frame(7, number, DisplayMode::Auto).await;
+            assert_eq!(
+                frame.unwrap().precision.dovi_fidelity(),
+                Some(DoviFidelity::Complete)
+            );
+        }
+    }
 }
 
 #[test]
@@ -267,8 +321,18 @@ fn run_family(script: impl Fn(&str) -> ScriptSnapshot, mmr: bool) {
     assert!(held[2].rgb()[0][0] > held[1].rgb()[0][0]);
     let before = held[0].rgb().to_vec();
     drop(environment);
+    // Never paired: shown, but only as an approximation.
+    let (environment, _) = evaluate(&script("absent"), || false).unwrap();
+    let unpaired = decode_frame(&environment, 7, 0, DisplayMode::Auto).unwrap();
+    assert_eq!(
+        unpaired.precision.dovi_fidelity(),
+        Some(DoviFidelity::MissingEnhancement)
+    );
+    drop(environment);
+    for frame in &held {
+        assert_eq!(frame.dovi_fidelity(), Some(DoviFidelity::Complete));
+    }
     for fault in [
-        "absent",
         "version",
         "missing_version",
         "orphan_version",

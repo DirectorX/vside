@@ -84,7 +84,7 @@ async fn generated_absolute_crop_executes_with_real_vsscript(cx: &mut TestAppCon
             "import vapoursynth as vs\ncore=vs.core\nclip=core.std.BlankClip(width=16,height=12,format=vs.RGB24,length=1)\nclip.set_output(1)\n{snippet}\nclip.set_output(0)\n"
         ),
     };
-    let (session, outputs) = RuntimeSession::open(snapshot).await.unwrap();
+    let (session, outputs) = RuntimeSession::open(snapshot, true).await.unwrap();
     for (index, size) in [(0, (8, 6)), (1, (16, 12))] {
         let info = outputs.iter().find(|info| info.index == index).unwrap();
         assert_eq!((info.width, info.height), size);

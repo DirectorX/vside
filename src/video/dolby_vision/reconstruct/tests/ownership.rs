@@ -139,7 +139,7 @@ fn opaque_extension_is_inspectable_but_cannot_seed_a_frame_after_success() {
     let Inspection::Header { body: Ok(body), .. } = unknown.color.dolby_vision_rpu() else {
         panic!("Unknown envelope must remain inspectable")
     };
-    assert!(body.describe().contains("201"));
+    assert!(body.describe(false).contains("201"));
     let error = Arc::new(unknown).reconstruct().unwrap_err().to_string();
     assert!(error.contains("CM40 L201"));
     assert_eq!(pixels(&good), before);

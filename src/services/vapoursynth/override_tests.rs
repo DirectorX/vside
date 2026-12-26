@@ -17,10 +17,13 @@ clip.std.SetFrameProps(_Matrix=999).set_output(2)
 clip.std.SetFrameProps(_Matrix=15).set_output(3)
 core.std.BlankClip(width=16,height=8,length=3,format=vs.RGBS,color=[0.5,0.25,0.75]).std.SetFrameProps(_Matrix=0,_Transfer=13,_Primaries=1,_Range=1,_ColorRange=0).set_output(4)
 "#;
-    let (session, _) = RuntimeSession::open(ScriptSnapshot {
-        path: directory.path().join("override.vpy"),
-        source: source.into(),
-    })
+    let (session, _) = RuntimeSession::open(
+        ScriptSnapshot {
+            path: directory.path().join("override.vpy"),
+            source: source.into(),
+        },
+        true,
+    )
     .await
     .unwrap();
     let baseline = session.source_frame(0, 0, DisplayMode::Auto).await.unwrap();
@@ -60,7 +63,7 @@ core.std.BlankClip(width=16,height=8,length=3,format=vs.RGBS,color=[0.5,0.25,0.7
     assert!(
         changed
             .precision
-            .save_snapshot(&directory.path().join("not-source.tiff"))
+            .save_snapshot(&directory.path().join("not-source.tiff"), None)
             .is_err()
     );
     assert_eq!(

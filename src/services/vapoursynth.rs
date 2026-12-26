@@ -1,6 +1,6 @@
 use crate::video::{
-    ColorOverrides, ColorTag, DisplayMode, DisplayTarget, Presentation, SignalRange, VideoFrame,
-    present,
+    ColorOverrides, ColorTag, DisplayMode, DisplayTarget, DoviFidelity, Presentation, SignalRange,
+    VideoFrame, present,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::sync::Arc;
@@ -193,7 +193,12 @@ impl RuntimeSession {
         )
     }
 
-    pub async fn open(snapshot: ScriptSnapshot) -> Result<(Self, Vec<OutputInfo>)> {
+    /// `approximate_dovi` applies until reload, so a playing output never
+    /// changes policy between frames.
+    pub async fn open(
+        snapshot: ScriptSnapshot,
+        approximate_dovi: bool,
+    ) -> Result<(Self, Vec<OutputInfo>)> {
         let (requests, receiver) = mpsc::channel::<FrameRequest>();
         let (ready, result) = async_channel::bounded(1);
         std::thread::Builder::new()
@@ -209,7 +214,7 @@ impl RuntimeSession {
                     if ready.send_blocking(Ok((outputs, completion))).is_err() {
                         return;
                     }
-                    serve_frames(&environment, &snapshot, receiver);
+                    serve_frames(&environment, &snapshot, receiver, approximate_dovi);
                 }
                 Err(error) => {
                     _ = ready.send_blocking(Err(error));
@@ -309,6 +314,7 @@ fn serve_frames(
     environment: &Environment,
     snapshot: &ScriptSnapshot,
     receiver: mpsc::Receiver<FrameRequest>,
+    approximate_dovi: bool,
 ) {
     // Remember only the interpretation requirement per output,
     // never RPU/mapping/DM data. Missing RPU after detection
@@ -343,7 +349,16 @@ fn serve_frames(
                     paired_outputs.insert(request.output);
                 }
             },
-        );
+        )
+        .and_then(|source| {
+            ensure!(
+                approximate_dovi
+                    || source.precision.dovi_fidelity() != Some(DoviFidelity::MissingEnhancement),
+                "Dolby Vision frame {} needs an enhancement layer that was not supplied. Approximate Dolby Vision is turned off in Settings → Preview",
+                request.frame
+            );
+            Ok(source)
+        });
         if request.reply.is_closed() {
             continue;
         }

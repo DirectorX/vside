@@ -33,6 +33,8 @@ pub(crate) struct Preferences {
     pub indent_width: usize,
     pub catch_up: bool,
     pub auto_hdr: bool,
+    /// Show labeled approximate Dolby Vision instead of an error.
+    pub approximate_dovi: bool,
 }
 impl Global for Preferences {}
 
@@ -125,6 +127,7 @@ impl Default for Preferences {
             indent_width: 4,
             catch_up: false,
             auto_hdr: true,
+            approximate_dovi: true,
         }
     }
 }
@@ -181,6 +184,9 @@ impl Preferences {
                 .unwrap_or(defaults.show_whitespace),
             catch_up: data["catch_up"].as_bool().unwrap_or(defaults.catch_up),
             auto_hdr: data["auto_hdr"].as_bool().unwrap_or(defaults.auto_hdr),
+            approximate_dovi: data["approximate_dovi"]
+                .as_bool()
+                .unwrap_or(defaults.approximate_dovi),
         })
     }
 
@@ -200,6 +206,7 @@ impl Preferences {
                 "show_whitespace": self.show_whitespace,
                 "wrap": self.wrap, "indent_width": self.indent_width,
                 "catch_up": self.catch_up, "auto_hdr": self.auto_hdr,
+                "approximate_dovi": self.approximate_dovi,
             }),
         )?;
         staged.as_file().sync_all()?;
@@ -508,6 +515,15 @@ impl Render for Settings {
         } else {
             preview
         };
+        let preview = preview.group(
+            SettingGroup::new().title("Dolby Vision").item(
+                SettingItem::new(
+                    "Allow approximate picture",
+                    toggle(|p| p.approximate_dovi, |p, v| p.approximate_dovi = v),
+                )
+                .description("When a frame's enhancement layer is missing, show the base layer labeled \"DV · approximate\". Turn off to show an error instead. Applies when a preview is loaded or refreshed."),
+            ),
+        );
         let runtime = self.runtime_page(cx);
         let sidebar_radius = gpui_kit::component::window_corner_radii(window, cx).bottom_left;
         let pane = SettingsPane::new("vside-settings")

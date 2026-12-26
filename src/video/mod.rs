@@ -12,6 +12,7 @@ pub use color::{
     ColorMetadata, ColorTag, MetadataValue, SampleKind, SignalRange, SourceFamily, SourceFormat,
 };
 pub use display::{DisplayMode, DisplayTarget, Presentation, present};
+pub(crate) use dolby_vision::DoviFidelity;
 #[cfg(test)]
 pub(crate) use dolby_vision::fixtures as dovi_fixtures;
 pub(crate) use dolby_vision::reconstruct::OriginalCodes;

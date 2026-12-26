@@ -5,7 +5,7 @@ fn linear_nits_transform() -> Transform {
     Transform {
         presentation: Presentation {
             mode: DisplayMode::DoviCore,
-            encoding: Encoding::DoviCore,
+            encoding: Encoding::DoviCore(DoviFidelity::Complete),
             target: DisplayTarget::DisplayP3,
             reason: None,
         },

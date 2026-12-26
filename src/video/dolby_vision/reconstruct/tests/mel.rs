@@ -2,7 +2,7 @@ use super::*;
 use dolby_vision::rpu::ConversionMode;
 
 #[test]
-fn fel_after_mel_fails_without_changing_retained_frame_or_reusing_its_rpu() {
+fn fel_after_mel_is_approximate_without_changing_retained_frame_or_reusing_its_rpu() {
     let mut rpu = DoviRpu::profile84_config(&GenerateConfig::default()).unwrap();
     rpu.convert_with_mode(ConversionMode::ToMel).unwrap();
     let mut input = original((1, 1), 0);
@@ -19,13 +19,15 @@ fn fel_after_mel_fails_without_changing_retained_frame_or_reusing_its_rpu() {
         .nlq
         .as_mut()
         .unwrap()
-        .linear_deadzone_threshold[2] = 1;
+        .linear_deadzone_threshold[2] = 1 << 15;
     let mut fel = original((1, 1), 0);
     fel.color.ancillary.insert(
         "DolbyVisionRPU".into(),
         MetadataValue::Data(rpu.write_hevc_unspec62_nalu().unwrap()),
     );
-    assert!(Arc::new(fel).reconstruct().is_err());
+    assert_eq!(held.dovi_fidelity(), Some(DoviFidelity::Complete));
+    let fel = Arc::new(fel).reconstruct().unwrap();
+    assert_eq!(fel.dovi_fidelity(), Some(DoviFidelity::MissingEnhancement));
     assert_eq!(
         held.rgb()
             .iter()
@@ -53,7 +55,7 @@ fn mel_camera_matches_same_core_render_and_keeps_original_source_export_guard() 
     let directory = tempfile::tempdir().unwrap();
     for extension in ["png", "tiff"] {
         assert!(
-            mel.save_snapshot(&directory.path().join(format!("source.{extension}")))
+            mel.save_snapshot(&directory.path().join(format!("source.{extension}")), None)
                 .is_err()
         );
     }

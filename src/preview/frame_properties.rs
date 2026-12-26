@@ -141,14 +141,11 @@ fn muted(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
 impl Preview {
     fn preview_description(&self, frame: &VideoFrame, native_active: bool) -> &'static str {
         if native_active {
-            if frame.dovi_reconstructed() {
-                "Dolby Vision · native HDR"
-            } else {
-                match frame.color.transfer_kind() {
-                    Transfer::Pq => "PQ · native HDR",
-                    Transfer::Hlg => "HLG · native HDR",
-                    _ => "Native HDR",
-                }
+            match (frame.dovi_fidelity(), frame.color.transfer_kind()) {
+                (Some(fidelity), _) => fidelity.badge(true),
+                (None, Transfer::Pq) => "PQ · native HDR",
+                (None, Transfer::Hlg) => "HLG · native HDR",
+                (None, _) => "Native HDR",
             }
         } else {
             self.presentation.map_or("Not available", |presentation| {
@@ -173,8 +170,8 @@ impl Preview {
             }
             _ => tag(color.primaries, primaries),
         };
-        let dovi = if frame.dovi_reconstructed() {
-            "Reconstructed"
+        let dovi = if let Some(fidelity) = frame.dovi_fidelity() {
+            fidelity.summary()
         } else if color.has_dolby_vision_metadata() {
             "Indicators detected · not applied"
         } else {
@@ -334,6 +331,32 @@ impl Preview {
         format!("{presentation}\n\n{}", frame.describe())
     }
 
+    /// Full text copied by the report button.
+    pub(super) fn frame_report(&self, window: &Window) -> Option<String> {
+        let frame = self.precision.as_ref()?;
+        let native_active = self.native.active();
+        let notice = self.native.notice(window);
+        let mut report = format!(
+            "{}\n{}\n\n{}",
+            self.preview_description(frame, native_active),
+            source_format(frame),
+            self.processing_report(frame, native_active, &notice)
+        );
+        let mut hdr = hdr_metadata(frame.source_color()).peekable();
+        if hdr.peek().is_some() {
+            use std::fmt::Write as _;
+            report.push_str("\n\nHDR metadata\n");
+            for (name, value) in hdr {
+                _ = writeln!(report, "{name}: {}", metadata_value(value, usize::MAX));
+            }
+        }
+        if !self.raw_properties.is_empty() {
+            report.push_str("\n\nRaw frame properties\n");
+            report.push_str(&self.raw_properties);
+        }
+        Some(report)
+    }
+
     pub(super) fn copy_frame_report(&self, cx: &Context<Self>) -> Clipboard {
         let owner = cx.weak_entity();
         Clipboard::new("copy-frame-report")
@@ -341,34 +364,11 @@ impl Preview {
             .tooltip("Copy frame report")
             .accessibility_label("Copy frame report")
             .value_fn(move |window, cx| {
-                let Some(view) = owner.upgrade() else {
-                    return SharedString::default();
-                };
-                let this = view.read(cx);
-                let Some(frame) = this.precision.as_ref() else {
-                    return SharedString::default();
-                };
-                let native_active = this.native.active();
-                let notice = this.native.notice(window);
-                let mut report = format!(
-                    "{}\n{}\n\n{}",
-                    this.preview_description(frame, native_active),
-                    source_format(frame),
-                    this.processing_report(frame, native_active, &notice)
-                );
-                let mut hdr = hdr_metadata(frame.source_color()).peekable();
-                if hdr.peek().is_some() {
-                    use std::fmt::Write as _;
-                    report.push_str("\n\nHDR metadata\n");
-                    for (name, value) in hdr {
-                        _ = writeln!(report, "{name}: {}", metadata_value(value, usize::MAX));
-                    }
-                }
-                if !this.raw_properties.is_empty() {
-                    report.push_str("\n\nRaw frame properties\n");
-                    report.push_str(&this.raw_properties);
-                }
-                report.into()
+                owner
+                    .upgrade()
+                    .and_then(|view| view.read(cx).frame_report(window))
+                    .unwrap_or_default()
+                    .into()
             })
     }
 }

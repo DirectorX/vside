@@ -58,7 +58,7 @@ impl VideoFrame {
         );
         if let Some(rendered) = crate::video::display::snapshot_frame(self, mode, native_headroom)?
         {
-            rendered.save_snapshot(path)
+            rendered.save_snapshot(path, self.dovi_fidelity().map(|f| f.snapshot_note()))
         } else {
             save_raster_snapshot(path, raster)
         }
@@ -82,9 +82,10 @@ impl VideoFrame {
             png::BitDepth::Eight
         }
     }
+    /// `note` is embedded as the PNG description.
     /// Stage beside destination: encode/validation failure never truncates a
     /// pre-existing file. Save dialog owns explicit overwrite approval.
-    pub(crate) fn save_snapshot(&self, path: &Path) -> Result<()> {
+    pub(crate) fn save_snapshot(&self, path: &Path, note: Option<&str>) -> Result<()> {
         ensure!(
             !self.dovi_reconstructed(),
             "DV reconstruction is not an unprocessed source snapshot"
@@ -128,7 +129,7 @@ impl VideoFrame {
             .unwrap_or_else(|| Path::new("."));
         let mut staged = tempfile::NamedTempFile::new_in(parent).context("Staging snapshot")?;
         if extension == "png" {
-            self.encode_png(staged.as_file_mut())?;
+            self.encode_png(staged.as_file_mut(), note)?;
         } else {
             self.encode_tiff(staged.as_file_mut())?;
         }
@@ -161,11 +162,14 @@ impl VideoFrame {
         // original YUV matrix and limited-range flags must NOT be copied here.
         Some([primaries as u8, transfer as u8, 0, 1])
     }
-    fn encode_png(&self, output: &mut std::fs::File) -> Result<()> {
+    fn encode_png(&self, output: &mut std::fs::File, note: Option<&str>) -> Result<()> {
         let depth = self.png_depth();
         let mut encoder = png::Encoder::new(output, self.width, self.height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(depth);
+        if let Some(note) = note {
+            encoder.add_text_chunk("Description".into(), note.into())?;
+        }
         let cicp = self.cicp();
         if cicp == Some([1, 13, 0, 1]) {
             encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);

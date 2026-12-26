@@ -3,7 +3,7 @@
 //! Caller explicitly declares original, progressive YUV10 + matching RPU.
 //! Input codes remain immutable; no generic YCbCr/RGB conversion precedes RPU.
 use super::{
-    Inspection,
+    DoviFidelity, Inspection,
     body::Dm,
     mapping::{Mapping, Piece},
 };
@@ -160,12 +160,7 @@ impl OriginalCodes {
     }
     pub(crate) fn reconstruct(self: Arc<Self>) -> Result<VideoFrame> {
         let inspection = self.color.dolby_vision_rpu();
-        let rejection = if self.enhancement.is_some() {
-            inspection.reconstruction_rejection(true)
-        } else {
-            inspection.core_rejection()
-        };
-        if let Some(reason) = rejection {
+        if let Some(reason) = inspection.core_rejection() {
             bail!("DV core requires a complete supported RPU on this exact frame: {reason}");
         }
         let Inspection::Header {
@@ -184,9 +179,7 @@ impl OriginalCodes {
             ((matches!(header.profile_hint, 5 | 8)
                 && !header.residual_enabled
                 && !mapping.canonical_mel)
-                || (header.profile_hint == 7
-                    && header.residual_enabled
-                    && (mapping.canonical_mel || self.enhancement.is_some())))
+                || (header.profile_hint == 7 && header.residual_enabled))
                 && !header.chroma_filter
                 && !header.spatial_filter
                 && header.normalized == 1,
@@ -248,7 +241,18 @@ impl OriginalCodes {
             range: ColorTag::Value(1),
             ..Default::default()
         };
-        VideoFrame::from_dovi(self.width, self.height, pixels, color, self)
+        // `render` composes the residual exactly when planes are attached. Without
+        // them the result is complete only if no residual could change it.
+        let missing = self.enhancement.is_none()
+            && mapping
+                .nlq
+                .is_some_and(|nlq| nlq.into_iter().any(|n| n.contributes()));
+        let fidelity = if missing {
+            DoviFidelity::MissingEnhancement
+        } else {
+            DoviFidelity::Complete
+        };
+        VideoFrame::from_dovi(self.width, self.height, pixels, color, self, fidelity)
     }
 }
 struct SignalRow<'a> {

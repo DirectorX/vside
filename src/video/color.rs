@@ -178,6 +178,10 @@ impl ColorMetadata {
     }
 
     pub fn describe(&self) -> String {
+        self.describe_as(None)
+    }
+    /// Source tags of a reconstructed frame, stating what its pixels applied.
+    pub(crate) fn describe_as(&self, reconstructed: Option<super::DoviFidelity>) -> String {
         format!(
             "Original color tags: transfer={:?}, primaries={:?}, matrix={:?}, range={:?} (legacy {:?}, resolved {:?})\nTransfer interpretation: {}{}{}{}\n{}{}",
             self.transfer,
@@ -208,9 +212,20 @@ impl ColorMetadata {
             } else {
                 ""
             },
-            self.dolby_vision_notice(),
+            match reconstructed {
+                None => self.dolby_vision_notice(),
+                Some(super::DoviFidelity::Complete) => {
+                    "Dolby Vision mapping applied, with every residual this frame declares."
+                }
+                Some(super::DoviFidelity::MissingEnhancement) => {
+                    "Dolby Vision mapping applied to the base layer only; the enhancement layer this frame declares is missing."
+                }
+            },
             if self.has_dolby_vision_metadata() {
-                format!("\n{}", self.dolby_vision_rpu().describe())
+                format!(
+                    "\n{}",
+                    self.dolby_vision_rpu().describe(reconstructed.is_some())
+                )
             } else {
                 String::new()
             }

@@ -21,7 +21,7 @@ fn canonical_mel_matches_mit_syntax_oracle_without_dropping_nlq() {
 }
 
 #[test]
-fn each_noncanonical_nlq_component_fails_closed_instead_of_becoming_bl_only() {
+fn only_nlq_components_that_change_pixels_count_as_a_missing_residual() {
     for component in 0..3 {
         for field in 0..8 {
             let mut rpu = mel();
@@ -40,13 +40,23 @@ fn each_noncanonical_nlq_component_fails_closed_instead_of_becoming_bl_only() {
             // Known generated fields only; do not pass mutated packets to the oracle.
             let data = rpu.write_hevc_unspec62_nalu().unwrap();
             if let Ok(body) = core(&data) {
-                assert!(!body.mapping.unwrap().canonical_mel);
+                let mapping = body.mapping.unwrap();
+                assert!(!mapping.canonical_mel);
                 let mut properties = BTreeMap::new();
                 properties.insert("DolbyVisionRPU".into(), MetadataValue::Data(data));
-                assert!(
-                    inspect(&properties, true).core_rejection().is_some(),
-                    "component {component}, field {field}"
-                );
+                assert!(inspect(&properties, true).core_rejection().is_none());
+                // Offset or maximum alone still yield zero for every code, and
+                // so does the smallest threshold: it rounds below one step.
+                let nlq = mapping.nlq.unwrap();
+                for (c, n) in nlq.into_iter().enumerate() {
+                    let changes = (0..1024).any(|code| n.residual(code) != Ok(0));
+                    assert_eq!(n.contributes(), changes);
+                    assert_eq!(
+                        changes,
+                        c == component && matches!(field, 4..=6),
+                        "{component}/{field}"
+                    );
+                }
             }
         }
     }

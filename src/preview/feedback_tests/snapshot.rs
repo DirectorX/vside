@@ -142,7 +142,7 @@ fn camera_saves_dv_preview_and_keeps_source_export_guard(cx: &mut TestAppContext
     assert!(!original.source_export_available());
     assert!(
         original
-            .save_snapshot(&directory.path().join("source.png"))
+            .save_snapshot(&directory.path().join("source.png"), None)
             .is_err()
     );
     cx.update(|cx| assert!(preview.read(cx).error.is_none()));

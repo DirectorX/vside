@@ -1,4 +1,4 @@
-use super::dolby_vision::reconstruct::OriginalCodes;
+use super::dolby_vision::{DoviFidelity, reconstruct::OriginalCodes};
 use super::{ColorMetadata, SourceFormat};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
@@ -25,7 +25,8 @@ pub struct VideoFrame {
     pub source: SourceFormat,
     pub color: ColorMetadata,
     pub non_finite_samples: usize,
-    original_dovi: Option<Arc<OriginalCodes>>,
+    /// Kept together: a reconstruction cannot exist without its fidelity.
+    original_dovi: Option<(Arc<OriginalCodes>, DoviFidelity)>,
     original_color: Option<ColorMetadata>,
     overrides: super::ColorOverrides,
 }
@@ -130,6 +131,7 @@ impl VideoFrame {
         rgb: Vec<[f32; 3]>,
         color: ColorMetadata,
         original: Arc<OriginalCodes>,
+        fidelity: DoviFidelity,
     ) -> Result<Self> {
         ensure!(
             rgb.len() == Self::pixel_count(width, height)?,
@@ -144,13 +146,16 @@ impl VideoFrame {
             source: original.source.clone(),
             color,
             non_finite_samples: 0,
-            original_dovi: Some(original),
+            original_dovi: Some((original, fidelity)),
             original_color: None,
             overrides: super::ColorOverrides::default(),
         })
     }
     pub(crate) fn dovi_reconstructed(&self) -> bool {
         self.original_dovi.is_some()
+    }
+    pub(crate) fn dovi_fidelity(&self) -> Option<DoviFidelity> {
+        self.original_dovi.as_ref().map(|(_, fidelity)| *fidelity)
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
@@ -176,12 +181,13 @@ impl VideoFrame {
     }
 
     pub fn describe(&self) -> String {
-        if let Some(original) = &self.original_dovi {
+        if let Some((original, fidelity)) = &self.original_dovi {
             return format!(
-                "Dolby Vision · Output {}, frame {}\nRetained: original integer planes; viewing copy: float32 linear BT.2020 cd/m².\nSource metadata:\n{}",
+                "Dolby Vision · {} · Output {}, frame {}\nRetained: original integer planes; viewing copy: float32 linear BT.2020 cd/m².\nSource metadata:\n{}",
+                fidelity.summary(),
                 original.output,
                 original.number,
-                original.color.describe()
+                original.color.describe_as(Some(*fidelity))
             );
         }
         let interpretation = if self.overrides.is_default() {

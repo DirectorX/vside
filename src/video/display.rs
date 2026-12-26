@@ -1,6 +1,6 @@
 //! Deterministic SDR presentation, separate from retained source RGB.
 //! Target is Display P3 or sRGB (D65, sRGB transfer), not native HDR/EDR.
-use super::{ColorMetadata, ColorTag, SignalRange, VideoFrame};
+use super::{ColorMetadata, ColorTag, DoviFidelity, SignalRange, VideoFrame};
 use anyhow::Result;
 
 mod fast;
@@ -64,7 +64,7 @@ enum Encoding {
     Sdr,
     Pq,
     Hlg,
-    DoviCore,
+    DoviCore(DoviFidelity),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,12 +89,12 @@ impl Presentation {
     pub(crate) fn is_hdr_source(self) -> bool {
         matches!(
             self.encoding,
-            Encoding::Pq | Encoding::Hlg | Encoding::DoviCore
+            Encoding::Pq | Encoding::Hlg | Encoding::DoviCore(_)
         )
     }
     pub fn badge(self, color: &ColorMetadata) -> &'static str {
         match self.encoding {
-            Encoding::DoviCore => "DV · SDR",
+            Encoding::DoviCore(fidelity) => fidelity.badge(false),
             Encoding::Diagnostic => color.display_badge(),
             Encoding::Sdr if self.target == DisplayTarget::DisplayP3 => "SDR · Display P3",
             Encoding::Sdr => "SDR · sRGB",
@@ -105,8 +105,14 @@ impl Presentation {
     pub fn describe(self, color: &ColorMetadata) -> String {
         let target = self.target.name();
         match self.encoding {
-            Encoding::DoviCore => {
-                format!("Dolby Vision core reconstruction · SDR {target} presentation")
+            Encoding::DoviCore(fidelity) => {
+                let mut text =
+                    format!("Dolby Vision core reconstruction · SDR {target} presentation");
+                if let Some(warning) = fidelity.warning() {
+                    text.push('\n');
+                    text.push_str(warning);
+                }
+                text
             }
             Encoding::Diagnostic => {
                 format!("{}\n{}", color.display_notice(), self.reason.unwrap_or(""))
@@ -257,18 +263,18 @@ fn plan(
 ) -> std::result::Result<Transform, &'static str> {
     let color = &frame.color;
     if mode == DisplayMode::DoviCore || (mode == DisplayMode::Auto && frame.dovi_reconstructed()) {
-        if !frame.dovi_reconstructed()
-            || target == DisplayTarget::Unverified
-            || frame.non_finite_samples != 0
-        {
+        let Some(fidelity) = frame
+            .dovi_fidelity()
+            .filter(|_| target != DisplayTarget::Unverified && frame.non_finite_samples == 0)
+        else {
             return Err(
                 "DV core requires owned original-code reconstruction and a known output color space",
             );
-        }
+        };
         return Ok(Transform {
             presentation: Presentation {
                 mode,
-                encoding: Encoding::DoviCore,
+                encoding: Encoding::DoviCore(fidelity),
                 target,
                 reason: None,
             },
@@ -352,7 +358,7 @@ impl Transform {
         rgb = apply(self.matrix, rgb);
         if matches!(
             self.presentation.encoding,
-            Encoding::Pq | Encoding::Hlg | Encoding::DoviCore
+            Encoding::Pq | Encoding::Hlg | Encoding::DoviCore(_)
         ) {
             let y = dot(self.presentation.target.luma(), rgb).max(0.);
             let scale = if y > 0. { shoulder(y) / y } else { 0. };

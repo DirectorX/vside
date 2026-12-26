@@ -236,7 +236,16 @@ impl Preview {
                 },
             )
             .when(automatic_dovi, |group| {
-                group.footer(Tag::secondary().small().child("Automatic Dolby Vision"))
+                let approximate = self
+                    .precision
+                    .as_ref()
+                    .and_then(|p| p.dovi_fidelity())
+                    .is_some_and(|f| f.warning().is_some());
+                group.footer(Tag::secondary().small().child(if approximate {
+                    "Automatic Dolby Vision · approximate"
+                } else {
+                    "Automatic Dolby Vision"
+                }))
             });
         let playback = GroupBox::new()
             .id("display-playback")

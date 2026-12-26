@@ -62,7 +62,7 @@ impl HdrTransform {
         anyhow::ensure!(
             matches!(
                 transform.presentation.encoding,
-                Encoding::Pq | Encoding::Hlg | Encoding::DoviCore
+                Encoding::Pq | Encoding::Hlg | Encoding::DoviCore(_)
             ),
             "Native HDR requires tagged PQ/HLG or explicitly reconstructed DV core"
         );

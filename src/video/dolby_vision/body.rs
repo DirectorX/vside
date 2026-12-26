@@ -67,7 +67,7 @@ impl Body {
         b.padding()?;
         Ok(Self { mapping, dm })
     }
-    pub fn describe(&self) -> String {
+    pub fn describe(&self, applied: bool) -> String {
         let mapping = self
             .mapping
             .as_ref()
@@ -76,8 +76,13 @@ impl Body {
         let dm = self.dm.as_ref().map(Dm::describe).unwrap_or_else(|| {
             "No DM core in this RPU; no inherited color transform assumed.".into()
         });
+        let status = if applied {
+            "applied to this picture"
+        } else {
+            "UNAPPLIED"
+        };
         format!(
-            "Bounded RPU core decoded, UNAPPLIED. {mapping}\n{dm}\nDynamic display mapping, trims and active-area crop NOT validated/applied. Known extension fields are encoded facts; unknown bodies remain opaque/unvalidated."
+            "Bounded RPU core decoded, {status}. {mapping}\n{dm}\nDynamic display mapping, trims and active-area crop NOT validated/applied. Known extension fields are encoded facts; unknown bodies remain opaque/unvalidated."
         )
     }
 }

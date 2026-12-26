@@ -87,6 +87,17 @@ impl FramePlan {
     }
 }
 
+/// First line of the native HDR notice. Only the frame itself can say what was
+/// applied, never the requested mode.
+pub(crate) fn active_label(source: Option<&VideoFrame>) -> String {
+    let fidelity = source.and_then(|frame| frame.dovi_fidelity());
+    let label = fidelity.map_or("HDR", |f| f.badge(true));
+    match fidelity.and_then(|f| f.warning()) {
+        Some(warning) => format!("{label}\n{warning}\nDisplay"),
+        None => label.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Controller, Ordering, PreparationSlot};
@@ -723,15 +734,7 @@ impl Controller {
     pub(crate) fn notice(&self, window: &Window) -> String {
         let s = self.state.borrow();
         if s.gate.active() {
-            let label = if s.mode == DisplayMode::DoviCore
-                || s.source
-                    .as_ref()
-                    .is_some_and(|frame| frame.dovi_reconstructed())
-            {
-                "DV · HDR"
-            } else {
-                "HDR"
-            };
+            let label = active_label(s.source.as_deref());
             #[cfg(target_os = "linux")]
             {
                 let peak = s.visible_headroom * crate::video::REFERENCE_WHITE;

@@ -360,3 +360,20 @@ fn mmr_uses_all_original_clamped_components_and_all_orders() {
     assert_eq!(out[0], 0.25);
     assert!((out[1] - expected).abs() < 1e-12);
 }
+
+#[test]
+fn a_single_code_above_ten_bits_is_rejected_in_any_plane() {
+    let build = |plane: usize, code: u16| {
+        let source = original((1, 1), 0);
+        let mut planes = source.planes.clone().map(Vec::from);
+        *planes[plane].last_mut().unwrap() = code;
+        OriginalCodes::new(4, 2, planes, source.source, source.color, 0, (3, 900))
+    };
+    for plane in 0..3 {
+        assert!(build(plane, 1023).is_ok());
+        for code in [1024, 1 << 15, u16::MAX] {
+            let error = build(plane, code).unwrap_err().to_string();
+            assert!(error.contains("non-10-bit"), "{error}");
+        }
+    }
+}

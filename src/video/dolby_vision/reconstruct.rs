@@ -49,8 +49,10 @@ impl OriginalCodes {
             planes[0].len() == count && planes[1].len() == cw * ch && planes[2].len() == cw * ch,
             "Invalid original DV plane lengths"
         );
+        // The limit is all ones, so the combined bits exceed it exactly when
+        // some code does. Unlike an early exit, this vectorizes.
         ensure!(
-            planes.iter().flatten().all(|v| *v <= 1023),
+            planes.iter().flatten().fold(0, |bits, v| bits | v) <= 1023,
             "DV core input contains non-10-bit codes"
         );
         Ok(Self {

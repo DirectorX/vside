@@ -50,7 +50,7 @@ An AVX2 planar-to-packed RGB prototype was not kept: in four interleaved 4K rele
 
 ## Dolby Vision reconstruction follow-up
 
-Most reconstruction time went to the analytic PQ curve. A 24 KiB piecewise table now estimates it, and a pixel keeps the estimate only when the table's error bound cannot change any rounded f32 channel; about 1% of benchmark pixels fall back to the analytic curve. The bound is checked by dense sampling with a fourfold margin, not proven. Polynomial-only mappings also use exact per-frame reshape tables. MMR mappings still evaluate the reshape per pixel.
+Most reconstruction time went to the analytic PQ curve. A 24 KiB piecewise table now estimates it, and a pixel keeps the estimate only when the table's error bound cannot change any rounded f32 channel; about 1% of benchmark pixels fall back to the analytic curve. The bound is checked by dense sampling with a fourfold margin, not proven. Polynomial-only mappings also use exact per-frame reshape tables. MMR channels still evaluate the reshape per pixel (improved later, see below).
 
 Median 4K 4:2:0 reconstruction with four workers, on a synthetic gradient with noise. This excludes VapourSynth, packing and presentation:
 
@@ -80,6 +80,12 @@ The shared CPU worker cap is now the number of cores the OS reports instead of f
 | P8.1 with order-3 MMR chroma | 127 ms | 71 ms | 157 ms | 103 ms |
 
 Both cases used 16-row tiles; their effect was not isolated. Other work was running on the Mac, so treat small differences as noise. A runtime tuner that compared neighboring worker counts on live frames was tried and removed: in most runs it was no faster than using every core, and noise could settle it on too few. UI responsiveness and real playback with every core in use still need checking.
+
+MMR frames now look up polynomial channels individually, share the MMR powers between both chroma channels, and convert coefficients once per frame. Every step keeps the reference evaluation order, and all benchmark pixels stayed bit-exact. With every core in use, 4K order-3 MMR reconstruction went from **74 to 53 ms** on the M1 Max and from **81 to 57 ms** on the noisier VM (median of four and fastest of four interleaved runs, respectively). Polynomial mappings did not change measurably, at about 36 ms and 40 ms. Files that need MMR therefore still miss the 41.7 ms interval at 24 fps, before counting frame fetch and presentation.
+
+A headless release-profile run over real media on the M1 Max timed the stages around reconstruction. Frame fetch took about 0.3–0.9 ms (median) for the 1080p60 DV samples and 2–2.5 ms for a 4K HDR10 remux, so requesting the next frame early did not raise throughput and was not added. For the 4K remux, RGB conversion took about 20 ms and SDR rendering 17–20 ms. The Mac was heavily loaded by other work during these runs, so they show which stages matter, not achievable frame rates.
+
+Single-threaded checks added about 8 ms to each 4K DV frame. The 10-bit input check now vectorizes (**4.1 to 0.5 ms**), and DV frames skip a finite-value scan (**4.3 ms**) that reconstruction already guarantees. Other frames keep that scan, now **2.1 ms**. These are isolated timings; the end-to-end gain was not measured.
 
 ## Native HDR brightness on the LG test display
 

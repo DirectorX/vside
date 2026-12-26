@@ -30,6 +30,18 @@ pub struct VideoFrame {
     overrides: super::ColorOverrides,
 }
 
+/// Narrow per-chunk counters let this full-frame scan vectorize.
+fn count_non_finite(samples: &[f32]) -> usize {
+    samples
+        .chunks(4096)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|sample| u32::from(!sample.is_finite()))
+                .sum::<u32>() as usize
+        })
+        .sum()
+}
 impl VideoFrame {
     /// Budget covers retained float RGB plus its separate 8-bit diagnostic view,
     /// not VapourSynth caches, GPUI uploads, or multiple in-flight sessions.
@@ -57,11 +69,7 @@ impl VideoFrame {
             rgb.len() == Self::pixel_count(width, height)?,
             "Invalid float RGB buffer length"
         );
-        let non_finite_samples = rgb
-            .as_flattened()
-            .iter()
-            .filter(|sample| !sample.is_finite())
-            .count();
+        let non_finite_samples = count_non_finite(rgb.as_flattened());
         Ok(Self {
             width,
             height,
@@ -123,9 +131,23 @@ impl VideoFrame {
         color: ColorMetadata,
         original: Arc<OriginalCodes>,
     ) -> Result<Self> {
-        let mut frame = Self::new(width, height, rgb, original.source.clone(), color)?;
-        frame.original_dovi = Some(original);
-        Ok(frame)
+        ensure!(
+            rgb.len() == Self::pixel_count(width, height)?,
+            "Invalid float RGB buffer length"
+        );
+        // Reconstruction fails on any non-finite pixel, so do not scan again.
+        debug_assert_eq!(count_non_finite(rgb.as_flattened()), 0);
+        Ok(Self {
+            width,
+            height,
+            rgb: rgb.into_boxed_slice(),
+            source: original.source.clone(),
+            color,
+            non_finite_samples: 0,
+            original_dovi: Some(original),
+            original_color: None,
+            overrides: super::ColorOverrides::default(),
+        })
     }
     pub(crate) fn dovi_reconstructed(&self) -> bool {
         self.original_dovi.is_some()
@@ -265,5 +287,22 @@ mod tests {
         assert!(VideoFrame::pixel_count(7680, 4320).is_ok());
         assert!(VideoFrame::pixel_count(16384, 16384).is_err());
         assert!(VideoFrame::new(2, 2, vec![[0.; 3]], source(8), ColorMetadata::default()).is_err());
+    }
+
+    #[test]
+    fn non_finite_count_covers_every_chunk_and_the_tail() {
+        let mut samples = vec![f32::MAX; 4096 * 2 + 5];
+        assert_eq!(count_non_finite(&samples), 0);
+        for (i, value) in [
+            (0, f32::NAN),
+            (4095, f32::INFINITY),
+            (4096, f32::NEG_INFINITY),
+            (4096 * 2 + 4, -f32::NAN),
+        ] {
+            samples[i] = value;
+        }
+        assert_eq!(count_non_finite(&samples), 4);
+        assert_eq!(count_non_finite(&vec![f32::NAN; 10_000]), 10_000);
+        assert_eq!(count_non_finite(&[]), 0);
     }
 }

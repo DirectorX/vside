@@ -84,8 +84,8 @@ fn pixel(
     let raw = row.sample(x);
     let signal = if composed {
         raw.map(|v| v / 4096.)
-    } else if let Some(tables) = &core.tables {
-        tables.value(raw)
+    } else if let Some(reshaper) = &core.reshaper {
+        reshaper.value(raw)
     } else {
         reshape(core.mapping, raw.map(|v| v / 1024.))
     };
@@ -101,45 +101,139 @@ fn pixel(
     );
     Ok(rgb.map(|v| v as f32))
 }
-/// Exact `reshape` results for polynomial-only mappings, where each output
-/// depends on its own input code. MMR mixes components and is not tabulated.
-struct ReshapeTables([Box<[f64]>; 3]);
-impl ReshapeTables {
+/// `reshape` prepared once per frame, with bit-identical results. Every sum and
+/// product keeps the order used there.
+struct Reshaper {
+    bounds: [(f64, f64); 3],
+    channels: [Channel; 3],
+    /// Reciprocal of a power of two, so multiplying equals dividing exactly.
+    scale: f64,
+    /// Highest MMR order used by any channel.
+    order: usize,
+}
+enum Channel {
+    /// Polynomial output depends only on the channel's own input code.
+    Table(Box<[f64]>),
+    Pieces {
+        pivots: Vec<f64>,
+        pieces: Vec<PreparedPiece>,
+    },
+}
+enum PreparedPiece {
+    Polynomial([f64; 3]),
+    Mmr { constant: f64, rows: Vec<[f64; 7]> },
+}
+impl Reshaper {
     /// Interpolated 10-bit chroma is always an exact multiple of 1/16 code.
     const CHROMA_STEPS: usize = 16;
 
-    fn new(mapping: &Mapping) -> Option<Self> {
-        if mapping
-            .curves
-            .iter()
-            .flat_map(|curve| &curve.pieces)
-            .any(|piece| matches!(piece, Piece::Mmr { .. }))
-        {
-            return None;
+    fn new(mapping: &Mapping) -> Self {
+        let mut order = 0;
+        let channels = std::array::from_fn(|c| {
+            let curve = &mapping.curves[c];
+            if curve
+                .pieces
+                .iter()
+                .all(|piece| matches!(piece, Piece::Polynomial(_)))
+            {
+                return Channel::Table(Self::table(mapping, c));
+            }
+            Channel::Pieces {
+                pivots: curve.pivots[1..curve.pivots.len() - 1]
+                    .iter()
+                    .map(|p| f64::from(*p) / 1024.)
+                    .collect(),
+                pieces: curve
+                    .pieces
+                    .iter()
+                    .map(|piece| match piece {
+                        Piece::Polynomial(k) => PreparedPiece::Polynomial(k.map(|k| k as f64)),
+                        Piece::Mmr {
+                            constant,
+                            coefficients,
+                        } => {
+                            order = order.max(coefficients.len());
+                            PreparedPiece::Mmr {
+                                constant: *constant as f64,
+                                rows: coefficients
+                                    .iter()
+                                    .map(|row| row.map(|k| k as f64))
+                                    .collect(),
+                            }
+                        }
+                    })
+                    .collect(),
+            }
+        });
+        Self {
+            bounds: mapping.curves.each_ref().map(|curve| {
+                (
+                    f64::from(curve.pivots[0]) / 1024.,
+                    f64::from(*curve.pivots.last().unwrap()) / 1024.,
+                )
+            }),
+            channels,
+            scale: 1. / (1u64 << mapping.denominator) as f64,
+            order,
         }
-        Some(Self(std::array::from_fn(|c| {
-            let steps = if c == 0 { 1 } else { Self::CHROMA_STEPS };
-            (0..=1023 * steps)
-                .map(|i| reshape(mapping, [i as f64 / steps as f64 / 1024.; 3])[c])
-                .collect()
-        })))
     }
 
+    fn table(mapping: &Mapping, channel: usize) -> Box<[f64]> {
+        // Other channels do not affect a polynomial one; their value is unused.
+        let steps = Self::steps(channel);
+        (0..=1023 * steps)
+            .map(|i| reshape(mapping, [i as f64 / steps as f64 / 1024.; 3])[channel])
+            .collect()
+    }
+
+    fn steps(channel: usize) -> usize {
+        if channel == 0 { 1 } else { Self::CHROMA_STEPS }
+    }
+
+    /// `raw` holds 10-bit codes as produced by `SignalRow::sample`.
     #[inline]
     fn value(&self, raw: [f64; 3]) -> [f64; 3] {
-        let steps = Self::CHROMA_STEPS as f64;
-        [
-            self.0[0][raw[0] as usize],
-            self.0[1][(raw[1] * steps) as usize],
-            self.0[2][(raw[2] * steps) as usize],
-        ]
+        let mut signal = [0.; 3];
+        // All channels share the powers of the seven MMR terms.
+        let mut powers = [[0.; 7]; 3];
+        if self.order > 0 {
+            signal =
+                std::array::from_fn(|c| (raw[c] / 1024.).clamp(self.bounds[c].0, self.bounds[c].1));
+            let [x, y, z] = signal;
+            powers[0] = [x, y, z, x * y, x * z, y * z, x * y * z];
+            for n in 1..self.order {
+                powers[n] = std::array::from_fn(|i| powers[n - 1][i] * powers[0][i]);
+            }
+        }
+        std::array::from_fn(|c| match &self.channels[c] {
+            Channel::Table(table) => table[(raw[c] * Self::steps(c) as f64) as usize],
+            Channel::Pieces { pivots, pieces } => {
+                let v = signal[c];
+                let value = match &pieces[pivots.partition_point(|p| v >= *p)] {
+                    PreparedPiece::Polynomial(k) => (k[2] * v + k[1]) * v + k[0],
+                    PreparedPiece::Mmr { constant, rows } => {
+                        rows.iter().zip(&powers).fold(*constant, |total, (k, s)| {
+                            total
+                                + (k[0] * s[0]
+                                    + k[1] * s[1]
+                                    + k[2] * s[2]
+                                    + k[3] * s[3]
+                                    + k[4] * s[4]
+                                    + k[5] * s[5]
+                                    + k[6] * s[6])
+                        })
+                    }
+                };
+                (value * self.scale).clamp(0., 1.)
+            }
+        })
     }
 }
 /// Per-frame inputs shared by every worker.
 pub(super) struct Core<'a> {
     mapping: &'a Mapping,
     transform: &'a Transform,
-    tables: Option<ReshapeTables>,
+    reshaper: Option<Reshaper>,
 }
 impl<'a> Core<'a> {
     #[cfg(test)]
@@ -147,7 +241,7 @@ impl<'a> Core<'a> {
         Self {
             mapping,
             transform,
-            tables: None,
+            reshaper: None,
         }
     }
 }
@@ -267,13 +361,12 @@ pub(super) fn render(
         None
     };
     let composed = composed.as_ref();
-    // Tables cost about 34k curve evaluations; small frames would not recoup it.
+    // Preparing costs up to 34k curve evaluations; small frames would not
+    // recoup it.
     let core = Core {
         mapping,
         transform,
-        tables: (composed.is_none() && count >= 256 * 1024)
-            .then(|| ReshapeTables::new(mapping))
-            .flatten(),
+        reshaper: (composed.is_none() && count >= 256 * 1024).then(|| Reshaper::new(mapping)),
     };
     if permit.count == 1 {
         let mut pq = PqCache::new();

@@ -73,11 +73,10 @@ fn disjoint_rows_are_bit_exact_to_original_analytic_loop_for_profiles_siting_and
                     bits(&render(&source, &mapping, &transform, reference.len()).unwrap()),
                     reference
                 );
-                for tabulated in [false, true] {
+                for prepared in [false, true] {
                     let mut core = Core::analytic(&mapping, &transform);
-                    if tabulated {
-                        // Profiles with MMR chroma stay on direct evaluation.
-                        core.tables = ReshapeTables::new(&mapping);
+                    if prepared {
+                        core.reshaper = Some(Reshaper::new(&mapping));
                     }
                     for workers in [1, 4] {
                         let mut output = vec![[f32::NAN; 3]; reference.len()];
@@ -85,7 +84,7 @@ fn disjoint_rows_are_bit_exact_to_original_analytic_loop_for_profiles_siting_and
                         assert_eq!(
                             bits(&output),
                             reference,
-                            "{subsampling:?} location {location}, workers {workers}, tables {tabulated}"
+                            "{subsampling:?} location {location}, workers {workers}, prepared {prepared}"
                         );
                     }
                 }
@@ -209,37 +208,60 @@ fn worker_errors_join_cleanly_and_never_return_partial_frame() {
 }
 
 #[test]
-fn reshape_tables_match_direct_evaluation_for_every_reachable_code() {
+fn prepared_reshape_matches_direct_evaluation_bit_for_bit() {
+    use crate::video::dolby_vision::fixtures::paired_mmr;
     let config = GenerateConfig::default();
-    let mut tabulated = 0;
-    for rpu in [
+    let mut mappings: Vec<_> = [
         DoviRpu::profile5_config(&config).unwrap(),
         DoviRpu::profile81_config(&config).unwrap(),
         DoviRpu::profile84_config(&config).unwrap(),
-    ] {
-        let source = original(&rpu, (1, 1), 0);
-        let (mapping, _) = core(&source);
-        let Some(tables) = ReshapeTables::new(&mapping) else {
-            continue;
-        };
-        tabulated += 1;
-        for i in 0..=1023 * 16u32 {
-            let raw = [
-                f64::from(i / 16),
-                f64::from(i) / 16.,
-                f64::from(1023 * 16 - i) / 16.,
-            ];
-            assert_eq!(
-                tables.value(raw).map(f64::to_bits),
-                reshape(&mapping, raw.map(|v| v / 1024.)).map(f64::to_bits)
-            );
+        paired_mmr(1),
+        paired_mmr(2),
+        paired_mmr(3),
+    ]
+    .iter()
+    .map(|rpu| core(&original(rpu, (1, 1), 0)).0)
+    .collect();
+    // Signed, uneven coefficients expose any change in summation order, and a
+    // curve mixing both piece kinds must select them exactly like `reshape`.
+    let unit = 1_i64 << mappings[0].denominator;
+    let uneven = |order: usize, seed: i64| Piece::Mmr {
+        constant: unit / 7,
+        coefficients: (0..order as i64)
+            .map(|row| {
+                std::array::from_fn(|i| {
+                    let k = unit / (3 + (seed + row * 5 + i as i64 * 11) % 13);
+                    if (i as i64 + row) % 2 == 0 { k } else { -k }
+                })
+            })
+            .collect(),
+    };
+    let mut mixed = mappings[0].clone();
+    mixed.curves[1].pivots = vec![64, 400, 700, 960];
+    mixed.curves[1].pieces = vec![
+        uneven(3, 1),
+        Piece::Polynomial([unit / 9, unit / 3, -unit / 5]),
+        uneven(1, 4),
+    ];
+    mixed.curves[2].pivots = vec![0, 1023];
+    mixed.curves[2].pieces = vec![uneven(2, 7)];
+    mappings.push(mixed);
+    for (n, mapping) in mappings.iter().enumerate() {
+        let reshaper = Reshaper::new(mapping);
+        let top = 1023 * 16u32;
+        for i in 0..=top {
+            for (y, cb, cr) in [
+                (i / 16, i, top - i),
+                (1023 - i / 16, i, i * 7919 % (top + 1)),
+                (i * 31 % 1024, i * 6007 % (top + 1), i),
+            ] {
+                let raw = [f64::from(y), f64::from(cb) / 16., f64::from(cr) / 16.];
+                assert_eq!(
+                    reshaper.value(raw).map(f64::to_bits),
+                    reshape(mapping, raw.map(|v| v / 1024.)).map(f64::to_bits),
+                    "mapping {n}, codes {raw:?}"
+                );
+            }
         }
     }
-    assert!(tabulated >= 2);
-    let source = original(
-        &crate::video::dolby_vision::fixtures::paired_mmr(3),
-        (1, 1),
-        0,
-    );
-    assert!(ReshapeTables::new(&core(&source).0).is_none());
 }

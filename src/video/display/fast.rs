@@ -268,7 +268,8 @@ pub(super) fn render(frame: &VideoFrame, transform: &Transform) -> Result<Vec<u8
         );
         return Ok(rgba);
     }
-    let pixels_per_job = width * 64;
+    // Small tiles keep workers evenly loaded at any count.
+    let pixels_per_job = width * 16;
     let jobs = rgba
         .chunks_mut(pixels_per_job * 4)
         .enumerate()

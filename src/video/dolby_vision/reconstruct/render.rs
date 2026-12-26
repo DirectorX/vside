@@ -189,8 +189,9 @@ pub(super) fn parallel(
 ) -> Result<()> {
     let width = original.width as usize;
     let height = original.height as usize;
-    // Usually 64-row tiles; at extreme aspect ratios cap queue at 64 jobs.
-    let rows_per_job = height.div_ceil(64).max(64).min(height);
+    // Small tiles keep workers evenly loaded at any count; at extreme aspect
+    // ratios cap the queue at 256 jobs.
+    let rows_per_job = height.div_ceil(256).max(16).min(height);
     let queue = Mutex::new(
         output
             .chunks_mut(width * rows_per_job)

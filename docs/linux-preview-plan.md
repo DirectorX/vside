@@ -72,6 +72,15 @@ The full app could not be linked with fat LTO in the VM or in an 8 GB container,
 | P8.1 polynomial | 262 ms | 76 ms | 76 ms |
 | P8.1 with order-3 MMR chroma | 275 ms | 158 ms | 160 ms |
 
+The shared CPU worker cap is now the number of cores the OS reports instead of four, and workers take 16-row tiles instead of 64-row ones. FEL composition keeps its own cap of four. Median 4K reconstruction from the `video`-only release crate on a 10-core M1 Max, idle and with six busy threads competing:
+
+| Mapping | Idle, 4 workers | Idle, 10 workers | Loaded, 4 workers | Loaded, 10 workers |
+| --- | ---: | ---: | ---: | ---: |
+| P5 | 66 ms | 37 ms | 91 ms | 59 ms |
+| P8.1 with order-3 MMR chroma | 127 ms | 71 ms | 157 ms | 103 ms |
+
+Both cases used 16-row tiles; their effect was not isolated. Other work was running on the Mac, so treat small differences as noise. A runtime tuner that compared neighboring worker counts on live frames was tried and removed: in most runs it was no faster than using every core, and noise could settle it on too few. UI responsiveness and real playback with every core in use still need checking.
+
 ## Native HDR brightness on the LG test display
 
 With KDE SDR brightness set to 150 nits and the manual peak override cleared, Wayland reported a 150-nit reference white and an 800-nit target. The LG advertised PQ but did not advertise a peak in EDID; 800 nits is not a panel measurement. A protocol trace confirmed Mesa tagged vside’s child surface with BT.2020 primaries and PQ transfer. Both desktop captures of the affected frame were 8-bit sRGB, so their difference cannot establish a PQ rendering error. The HDR badge now reports both compositor values. With KDE overridden to 300 nits, mpv's native PQ presentation still appeared brighter in a matched screenshot. Its Wayland image description carried a 300-nit mastering peak and light-level metadata that vside lacked. vside now signals its rendered peak via `VK_EXT_hdr_metadata` on supported drivers. A Wayland protocol trace verified the initial 300-nit description and a staged change to 600 nits. The transform itself is unchanged. A later full-window comparison isolated the residual darkening to the client frame: its black shadows blended over the PQ child through the transparent parent. With compositor-drawn decorations, two full-preview gray patches matched mpv exactly (163 and 197 in the desktop capture, previously 109 and 132). Lamp and shadow samples in the original test shot also matched within two 8-bit capture codes. The video remains below the UI so popups keep their normal stacking. Compositors that decline server decorations use SDR until the toolkit can omit its interior shadow for these windows.

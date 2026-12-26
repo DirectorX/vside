@@ -40,10 +40,9 @@ impl Drop for Permit<'_> {
 pub(super) fn budget() -> &'static Budget {
     static BUDGET: OnceLock<Budget> = OnceLock::new();
     BUDGET.get_or_init(|| {
-        let capacity = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 4);
+        // Every core the OS grants. Workers pull small tiles from a shared
+        // queue, so cores slowed by other work simply take fewer of them.
+        let capacity = std::thread::available_parallelism().map_or(1, |n| n.get());
         Budget {
             available: Mutex::new(capacity),
             changed: Condvar::new(),

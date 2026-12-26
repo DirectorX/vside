@@ -281,7 +281,7 @@ fn native_chroma_pivot_selects_between_polynomial_and_mmr_pieces_exactly() {
 fn unknown_phase_luma_method_and_order_reject_instead_of_approximating() {
     let rpu = paired_mmr(1);
     let mut map = mapping(&rpu);
-    for phase in 1..=5 {
+    for phase in [1, 3, 4, 5] {
         let mut base = sized_codes(&rpu, 512, 4, 2);
         base.chroma_location = phase;
         let mut extra = sized_codes(&rpu, 512, 4, 2);

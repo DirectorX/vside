@@ -387,3 +387,41 @@ fn prepared_predictions_match_every_code_for_mixed_curve() {
         }
     }
 }
+
+#[test]
+fn top_left_pairs_compose_like_left_center_and_differ_only_in_chroma_upsampling() {
+    for rpu in [fel_rpu(), paired_mmr(3)] {
+        for half in [false, true] {
+            let pair = |location: u8| {
+                let mut base = sized_codes(&rpu, 512, 16, 8);
+                let size = if half { (8, 4) } else { (16, 8) };
+                let mut extra = sized_codes(&rpu, 512, size.0, size.1);
+                for (p, plane) in base.planes.iter_mut().enumerate() {
+                    for (i, v) in plane.iter_mut().enumerate() {
+                        *v = 440 + ((i * 37 + p * 11) % 140) as u16;
+                    }
+                }
+                for (p, plane) in extra.planes.iter_mut().enumerate() {
+                    for (i, v) in plane.iter_mut().enumerate() {
+                        *v = 500 + ((i * 7 + p * 3) % 24) as u16;
+                    }
+                }
+                base.chroma_location = location;
+                extra.chroma_location = location;
+                Arc::new(base.with_enhancement(Arc::new(extra)).unwrap())
+            };
+            let (left, top_left) = (pair(0), pair(2));
+            let map = mapping(&rpu);
+            // Same 12-bit signal: ETSI has no location-dependent composition.
+            let signal = planes(&left, &map).unwrap();
+            assert_eq!(signal, planes(&top_left, &map).unwrap());
+            let [left, top_left] = [left, top_left].map(|p| p.reconstruct().unwrap());
+            assert_eq!(top_left.dovi_fidelity(), Some(DoviFidelity::Complete));
+            // The declared location must still move chroma against luma.
+            assert_ne!(left.rgb(), top_left.rgb());
+        }
+    }
+    for location in [1, 3, 4, 5] {
+        assert!(OriginalCodes::check_enhancement_grid((16, 8), (8, 4), location, true).is_err());
+    }
+}

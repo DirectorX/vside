@@ -154,18 +154,18 @@ fn paired_half_grid_matches_prefiltered_same_grid_and_rejects_invalid_transport(
 import vapoursynth as vs
 core=vs.core
 base=core.std.BlankClip(width=4,height=4,length=3,format=vs.YUV420P10,color=[512,512,512])
-size=4 if MODE in ('prefiltered','v2_full') else 2
+size=4 if MODE in ('prefiltered','top_left_full','v2_full') else 2
 el=core.std.BlankClip(width=size,height=size,length=3,format=vs.YUV420P10,color=[512,511,513])
 def pair(n,f):
     b,e=[p.copy() for p in f]
     for p in b,e:
         p.props.DolbyVisionRPU=RPU
         p.props['_FieldBased']=0
-        p.props['_ChromaLocation']=1 if MODE=='phase' else 0
+        p.props['_ChromaLocation']=1 if MODE=='phase' else 2 if MODE in ('top_left','top_left_full') else 0
     b.props['_Transfer']=16
     e.props['_VSIDE_DoviFrameNumber']=n
     e.props['_VSIDE_DoviOutputIndex']=7
-    if MODE=='prefiltered':
+    if MODE in ('prefiltered','top_left_full'):
         pattern=[[497,507,517,519],[508,518,528,530],[532,542,552,554],[543,553,563,565]]
     elif MODE=='overshoot':
         pattern=[[1023,0],[0,0]]
@@ -174,7 +174,7 @@ def pair(n,f):
     if MODE!='v2_full':
         for y,row in enumerate(pattern):
             for x,v in enumerate(row):e[0][y,x]=v+(n if MODE!='overshoot' else 0)
-    b.props['_VSIDE_DoviEnhancementVersion']=1 if MODE in ('prefiltered','v1_half') else 2
+    b.props['_VSIDE_DoviEnhancementVersion']=1 if MODE in ('prefiltered','top_left_full','v1_half') else 2
     b.props['_VSIDE_DoviEnhancement']=e
     return b
 core.std.ModifyFrame(base,clips=[base,el],selector=pair).set_output(7)
@@ -198,10 +198,21 @@ core.std.ModifyFrame(base,clips=[base,el],selector=pair).set_output(7)
                 first = Some(actual.precision.rgb().to_vec());
             }
         }
+        let (native, _) = evaluate(&script("top_left"), || false).unwrap();
+        let (native_full, _) = evaluate(&script("top_left_full"), || false).unwrap();
+        for n in 0..3 {
+            let actual = decode_frame(&native, 7, n, DisplayMode::Auto).unwrap();
+            let expected = decode_frame(&native_full, 7, n, DisplayMode::Auto).unwrap();
+            assert_eq!(
+                actual.precision.dovi_fidelity(),
+                Some(DoviFidelity::Complete)
+            );
+            assert_eq!(actual.precision.rgb(), expected.precision.rgb());
+        }
         for (mode, message) in [
             ("v1_half", "already match the base grid"),
             ("v2_full", "exactly half the base width and height"),
-            ("phase", "requires left-center chroma location 0"),
+            ("phase", "requires chroma location 0"),
             ("overshoot", "exceeds the qualified 10-bit NLQ input range"),
         ] {
             let (env, _) = evaluate(&script(mode), || false).unwrap();

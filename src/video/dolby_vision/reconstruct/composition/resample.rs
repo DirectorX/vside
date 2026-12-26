@@ -1,8 +1,11 @@
 //! Original implementation of the separable filter mathematics in ETSI GS CCM
 //! 001 V1.1.1 Annex B.3. Runs on quantized EL codes, before nonlinear NLQ.
 //!
-//! Annex B.3 is informative. Its chroma phase and taps differ from FelBaker's;
-//! neither is verified for native top-left P7 FEL. Keep the half-grid phase gate.
+//! Annex B.3 is informative but the only published filter, with no variant per
+//! chroma location. On a real top-left P7 FEL sample the enhancement luma sits at
+//! +0.25 vertically and about 0 horizontally (docs/dolby-vision-enhancement.md),
+//! which matches these taps and not a horizontally centered filter. That sample
+//! has too little chroma residual to measure the chroma phase the same way.
 use anyhow::{Result, ensure};
 
 fn rounded_code(sum: i32, shift: u32) -> u16 {

@@ -8,6 +8,13 @@ use crate::video::MetadataValue;
 mod mmr;
 mod resample;
 
+/// Left-center (0) and top-left (2). ETSI defines one MMR luma alignment and one
+/// enhancement filter without chroma-location variants, so both share them; the
+/// location still selects the later chroma upsampling to RGB.
+fn supported_location(location: u8) -> bool {
+    matches!(location, 0 | 2)
+}
+
 impl OriginalCodes {
     pub(crate) fn check_paired_size(width: u32, height: u32, source: &SourceFormat) -> Result<()> {
         Self::check_size(width, height, source)?;
@@ -40,8 +47,8 @@ impl OriginalCodes {
                 "Version-2 enhancement requires exactly half the base width and height"
             );
             ensure!(
-                location == 0,
-                "Version-2 enhancement requires left-center chroma location 0"
+                supported_location(location),
+                "Version-2 enhancement requires chroma location 0 (left-center) or 2 (top-left)"
             );
         } else {
             ensure!(
@@ -138,8 +145,8 @@ pub(super) fn check_signal(original: &OriginalCodes, mapping: &Mapping) -> Resul
         .flat_map(|c| &c.pieces)
         .any(|piece| matches!(piece, Piece::Mmr { .. }));
     ensure!(
-        !has_mmr || original.chroma_location == 0,
-        "Paired FEL MMR currently requires left-center chroma location 0; no guessed phase filter"
+        !has_mmr || supported_location(original.chroma_location),
+        "Paired FEL MMR requires chroma location 0 (left-center) or 2 (top-left)"
     );
     Ok(())
 }

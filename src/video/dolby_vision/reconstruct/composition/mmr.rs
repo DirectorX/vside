@@ -5,6 +5,7 @@ use super::*;
 
 const GRID: i64 = 1 << 20;
 
+/// The standard's single luma alignment; it does not depend on chroma location.
 pub(super) fn aligned_luma(original: &OriginalCodes, x: usize, y: usize) -> u16 {
     let width = original.width as usize;
     let center = 2 * x;

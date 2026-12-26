@@ -73,14 +73,21 @@ fn disjoint_rows_are_bit_exact_to_original_analytic_loop_for_profiles_siting_and
                     bits(&render(&source, &mapping, &transform, reference.len()).unwrap()),
                     reference
                 );
-                for workers in [1, 4] {
-                    let mut output = vec![[f32::NAN; 3]; reference.len()];
-                    parallel(&source, &mapping, &transform, &mut output, workers, None).unwrap();
-                    assert_eq!(
-                        bits(&output),
-                        reference,
-                        "{subsampling:?} location {location}, workers {workers}"
-                    );
+                for tabulated in [false, true] {
+                    let mut core = Core::analytic(&mapping, &transform);
+                    if tabulated {
+                        // Profiles with MMR chroma stay on direct evaluation.
+                        core.tables = ReshapeTables::new(&mapping);
+                    }
+                    for workers in [1, 4] {
+                        let mut output = vec![[f32::NAN; 3]; reference.len()];
+                        parallel(&source, &core, &mut output, workers, None).unwrap();
+                        assert_eq!(
+                            bits(&output),
+                            reference,
+                            "{subsampling:?} location {location}, workers {workers}, tables {tabulated}"
+                        );
+                    }
                 }
                 assert_eq!(source.planes, retained);
                 assert_eq!(source.color, metadata);
@@ -155,12 +162,15 @@ fn pq_cache_matches_analytic_bits_for_hits_collisions_and_special_values() {
         check(&mut cache, code);
         check(&mut cache, code);
     }
-    let entries = cache.0.map(|(key, value)| (key, value.to_bits()));
+    let entries = cache.exact.map(|(key, value)| (key, value.to_bits()));
     for n in 0..1024 {
         check(&mut cache, -f64::from(n));
         check(&mut cache, 1. + f64::from(n));
     }
-    assert_eq!(cache.0.map(|(key, value)| (key, value.to_bits())), entries);
+    assert_eq!(
+        cache.exact.map(|(key, value)| (key, value.to_bits())),
+        entries
+    );
     for i in 0..=4096 {
         // More distinct dyadic inputs than slots, with repeated lookups.
         for code in [
@@ -184,10 +194,52 @@ fn worker_errors_join_cleanly_and_never_return_partial_frame() {
     transform.linear[0][0] = f64::NAN;
     let mut output = vec![[0.; 3]; (source.width * source.height) as usize];
     assert!(
-        parallel(&source, &mapping, &transform, &mut output, 4, None)
-            .unwrap_err()
-            .to_string()
-            .contains("Non-finite DV reconstruction")
+        parallel(
+            &source,
+            &Core::analytic(&mapping, &transform),
+            &mut output,
+            4,
+            None
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Non-finite DV reconstruction")
     );
     assert!(render(&source, &mapping, &transform, output.len()).is_err());
+}
+
+#[test]
+fn reshape_tables_match_direct_evaluation_for_every_reachable_code() {
+    let config = GenerateConfig::default();
+    let mut tabulated = 0;
+    for rpu in [
+        DoviRpu::profile5_config(&config).unwrap(),
+        DoviRpu::profile81_config(&config).unwrap(),
+        DoviRpu::profile84_config(&config).unwrap(),
+    ] {
+        let source = original(&rpu, (1, 1), 0);
+        let (mapping, _) = core(&source);
+        let Some(tables) = ReshapeTables::new(&mapping) else {
+            continue;
+        };
+        tabulated += 1;
+        for i in 0..=1023 * 16u32 {
+            let raw = [
+                f64::from(i / 16),
+                f64::from(i) / 16.,
+                f64::from(1023 * 16 - i) / 16.,
+            ];
+            assert_eq!(
+                tables.value(raw).map(f64::to_bits),
+                reshape(&mapping, raw.map(|v| v / 1024.)).map(f64::to_bits)
+            );
+        }
+    }
+    assert!(tabulated >= 2);
+    let source = original(
+        &crate::video::dolby_vision::fixtures::paired_mmr(3),
+        (1, 1),
+        0,
+    );
+    assert!(ReshapeTables::new(&core(&source).0).is_none());
 }

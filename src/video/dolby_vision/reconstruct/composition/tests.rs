@@ -97,8 +97,7 @@ fn composed_rows_match_serial_render_with_every_worker_count() {
         let mut output = vec![[0.; 3]; 520];
         render::parallel(
             &paired,
-            &mapping,
-            &transform,
+            &render::Core::analytic(&mapping, &transform),
             &mut output,
             workers,
             Some(&signal),

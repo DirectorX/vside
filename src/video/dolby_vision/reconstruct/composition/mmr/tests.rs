@@ -219,8 +219,7 @@ fn mmr_runs_before_residual_and_color_without_reusing_mapped_luma() {
             let mut output = vec![[0.; 3]; 24];
             render::parallel(
                 &source,
-                &map,
-                &transform,
+                &render::Core::analytic(&map, &transform),
                 &mut output,
                 workers,
                 Some(&actual),

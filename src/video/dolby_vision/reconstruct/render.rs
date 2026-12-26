@@ -1,13 +1,22 @@
-//! Same analytic f64 pixel math, disjoint rows, shared CPU worker budget.
+//! Same results as the analytic f64 pixel math, disjoint rows, shared CPU
+//! worker budget.
 use super::*;
 use crate::video::workers::budget;
 use std::{collections::VecDeque, sync::Mutex};
+mod pq_table;
+use pq_table::PqTable;
 // Small worker-local cache of exact analytic results, keyed by all f64 bits.
 // Collisions only cause recomputation; nothing persists across frames.
-struct PqCache([(u64, f64); 256]);
+struct PqCache {
+    table: &'static PqTable,
+    exact: [(u64, f64); 256],
+}
 impl PqCache {
     fn new() -> Self {
-        Self([(u64::MAX, 0.); 256])
+        Self {
+            table: PqTable::shared(),
+            exact: [(u64::MAX, 0.); 256],
+        }
     }
 
     #[inline]
@@ -26,7 +35,7 @@ impl PqCache {
         let key = code.to_bits();
         let mixed = key ^ (key >> 32);
         let index = (mixed.wrapping_mul(0x9e3779b97f4a7c15) >> 56) as usize;
-        let entry = &mut self.0[index];
+        let entry = &mut self.exact[index];
         if entry.0 != key {
             *entry = (key, crate::video::display::pq_eotf(code));
         }
@@ -34,10 +43,40 @@ impl PqCache {
     }
 }
 
+/// Table-based result, only when every channel rounds to the same f32 anywhere
+/// within the error bound. Otherwise the caller runs the analytic path.
+#[inline]
+fn estimate(transform: &Transform, signal: [f64; 3], table: &PqTable) -> Option<[f32; 3]> {
+    let code = apply(
+        transform.nonlinear,
+        std::array::from_fn(|c| signal[c] - transform.offset[c]),
+    );
+    let light = [
+        table.estimate(code[0])?,
+        table.estimate(code[1])?,
+        table.estimate(code[2])?,
+    ];
+    let rgb = apply(transform.linear, light);
+    let mut output = [0.; 3];
+    for c in 0..3 {
+        let error = pq_table::RELATIVE_ERROR
+            * (0..3)
+                .map(|k| transform.linear[c][k].abs() * light[k])
+                .sum::<f64>();
+        // f32 rounding is monotonic, so equal ends fix everything between.
+        // Non-finite and out-of-range values go to the analytic path's check.
+        let low = (rgb[c] - error) as f32;
+        if low != (rgb[c] + error) as f32 || !low.is_finite() {
+            return None;
+        }
+        output[c] = rgb[c] as f32;
+    }
+    Some(output)
+}
+
 fn pixel(
     row: &SignalRow<'_>,
-    mapping: &Mapping,
-    transform: &Transform,
+    core: &Core<'_>,
     x: usize,
     composed: bool,
     pq: &mut PqCache,
@@ -45,9 +84,15 @@ fn pixel(
     let raw = row.sample(x);
     let signal = if composed {
         raw.map(|v| v / 4096.)
+    } else if let Some(tables) = &core.tables {
+        tables.value(raw)
     } else {
-        reshape(mapping, raw.map(|v| v / 1024.))
+        reshape(core.mapping, raw.map(|v| v / 1024.))
     };
+    let transform = core.transform;
+    if let Some(rgb) = estimate(transform, signal, pq.table) {
+        return Ok(rgb);
+    }
     let rgb = transform.pixel_with_pq(signal, |code| pq.value(code));
     ensure!(
         rgb.iter()
@@ -56,6 +101,56 @@ fn pixel(
     );
     Ok(rgb.map(|v| v as f32))
 }
+/// Exact `reshape` results for polynomial-only mappings, where each output
+/// depends on its own input code. MMR mixes components and is not tabulated.
+struct ReshapeTables([Box<[f64]>; 3]);
+impl ReshapeTables {
+    /// Interpolated 10-bit chroma is always an exact multiple of 1/16 code.
+    const CHROMA_STEPS: usize = 16;
+
+    fn new(mapping: &Mapping) -> Option<Self> {
+        if mapping
+            .curves
+            .iter()
+            .flat_map(|curve| &curve.pieces)
+            .any(|piece| matches!(piece, Piece::Mmr { .. }))
+        {
+            return None;
+        }
+        Some(Self(std::array::from_fn(|c| {
+            let steps = if c == 0 { 1 } else { Self::CHROMA_STEPS };
+            (0..=1023 * steps)
+                .map(|i| reshape(mapping, [i as f64 / steps as f64 / 1024.; 3])[c])
+                .collect()
+        })))
+    }
+
+    #[inline]
+    fn value(&self, raw: [f64; 3]) -> [f64; 3] {
+        let steps = Self::CHROMA_STEPS as f64;
+        [
+            self.0[0][raw[0] as usize],
+            self.0[1][(raw[1] * steps) as usize],
+            self.0[2][(raw[2] * steps) as usize],
+        ]
+    }
+}
+/// Per-frame inputs shared by every worker.
+pub(super) struct Core<'a> {
+    mapping: &'a Mapping,
+    transform: &'a Transform,
+    tables: Option<ReshapeTables>,
+}
+impl<'a> Core<'a> {
+    #[cfg(test)]
+    pub(super) fn analytic(mapping: &'a Mapping, transform: &'a Transform) -> Self {
+        Self {
+            mapping,
+            transform,
+            tables: None,
+        }
+    }
+}
 struct Rows<'a> {
     first: usize,
     output: &'a mut [[f32; 3]],
@@ -63,8 +158,7 @@ struct Rows<'a> {
 fn work(
     queue: &Mutex<VecDeque<Rows<'_>>>,
     original: &OriginalCodes,
-    mapping: &Mapping,
-    transform: &Transform,
+    core: &Core<'_>,
     composed: Option<&[Box<[u16]>; 3]>,
 ) -> Result<()> {
     let mut pq = PqCache::new();
@@ -80,7 +174,7 @@ fn work(
         {
             let row = original.signal_row(composed.unwrap_or(&original.planes), job.first + row);
             for (x, target) in output.iter_mut().enumerate() {
-                *target = pixel(&row, mapping, transform, x, composed.is_some(), &mut pq)?;
+                *target = pixel(&row, core, x, composed.is_some(), &mut pq)?;
             }
         }
     }
@@ -88,8 +182,7 @@ fn work(
 }
 pub(super) fn parallel(
     original: &OriginalCodes,
-    mapping: &Mapping,
-    transform: &Transform,
+    core: &Core<'_>,
     output: &mut [[f32; 3]],
     workers: usize,
     composed: Option<&[Box<[u16]>; 3]>,
@@ -115,14 +208,12 @@ pub(super) fn parallel(
             // if the OS refuses some/all helpers.
             if let Ok(handle) = std::thread::Builder::new()
                 .name("vside-dv".into())
-                .spawn_scoped(scope, || {
-                    work(&queue, original, mapping, transform, composed)
-                })
+                .spawn_scoped(scope, || work(&queue, original, core, composed))
             {
                 handles.push(handle);
             }
         }
-        let mut failure = work(&queue, original, mapping, transform, composed).err();
+        let mut failure = work(&queue, original, core, composed).err();
         // Always join every helper before returning an error or releasing the
         // CPU permit/output borrows. No orphaned work or partial frame adoption.
         for handle in handles {
@@ -175,31 +266,25 @@ pub(super) fn render(
         None
     };
     let composed = composed.as_ref();
+    // Tables cost about 34k curve evaluations; small frames would not recoup it.
+    let core = Core {
+        mapping,
+        transform,
+        tables: (composed.is_none() && count >= 256 * 1024)
+            .then(|| ReshapeTables::new(mapping))
+            .flatten(),
+    };
     if permit.count == 1 {
         let mut pq = PqCache::new();
         for y in 0..original.height as usize {
             let row = original.signal_row(composed.unwrap_or(&original.planes), y);
             for x in 0..original.width as usize {
-                pixels.push(pixel(
-                    &row,
-                    mapping,
-                    transform,
-                    x,
-                    composed.is_some(),
-                    &mut pq,
-                )?);
+                pixels.push(pixel(&row, &core, x, composed.is_some(), &mut pq)?);
             }
         }
     } else {
         pixels.resize(count, [0.; 3]);
-        parallel(
-            original,
-            mapping,
-            transform,
-            &mut pixels,
-            permit.count,
-            composed,
-        )?;
+        parallel(original, &core, &mut pixels, permit.count, composed)?;
     }
     // Permit is released on return, before downstream frame/presentation work.
     Ok(pixels)

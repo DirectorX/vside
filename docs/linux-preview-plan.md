@@ -48,6 +48,20 @@ Even with faster tone mapping, this benchmark excludes RGB conversion/packing an
 
 An AVX2 planar-to-packed RGB prototype was not kept: in four interleaved 4K release runs, a fresh packed buffer took **19.7–19.9 ms** median with the existing scalar loop and **18.8–19.1 ms** with AVX2. The subsequent `VideoFrame` construction and non-finite scan took **4.6 ms** either way. A roughly 1 ms gain did not justify adding unsafe architecture-specific code. The prototype and temporary benchmark were removed. For a larger improvement, investigate eliminating the intermediate packed copy (for example, retaining owned planes through native upload) before revisiting SIMD for this stage. Any such change must preserve full float precision, source identity and non-finite handling.
 
+## Dolby Vision reconstruction follow-up
+
+Most reconstruction time went to the analytic PQ curve. A 24 KiB piecewise table now estimates it, and a pixel keeps the estimate only when the table's error bound cannot change any rounded f32 channel; about 1% of benchmark pixels fall back to the analytic curve. The bound is checked by dense sampling with a fourfold margin, not proven. Polynomial-only mappings also use exact per-frame reshape tables. MMR mappings still evaluate the reshape per pixel.
+
+Median 4K 4:2:0 reconstruction with four workers, on a synthetic gradient with noise. This excludes VapourSynth, packing and presentation:
+
+| Mapping | macOS before | macOS after | Linux VM before | Linux VM after |
+| --- | ---: | ---: | ---: | ---: |
+| P5 | 292 ms | 74 ms | 316 ms | 129 ms |
+| P8.1 polynomial | 296 ms | 74 ms | 315 ms | 129 ms |
+| P8.1 with order-3 MMR chroma | 300 ms | 155 ms | 349 ms | 217 ms |
+
+Every output pixel matched the analytic result bit for bit in all three cases on both systems. The Linux figures come from an 8-core aarch64 Debian VM and three interleaved same-binary runs, built without LTO because the release profile ran out of memory there; do not compare them directly with macOS or the shipped build. The flat frames in the windowed measurements above favored the old PQ cache, so their DV figure understates the old cost of real content. Windowed DV playback has not been remeasured, and 4K reconstruction alone still exceeds the 41.7 ms frame interval at 24 fps. The temporary benchmark was removed.
+
 ## Native HDR brightness on the LG test display
 
 With KDE SDR brightness set to 150 nits and the manual peak override cleared, Wayland reported a 150-nit reference white and an 800-nit target. The LG advertised PQ but did not advertise a peak in EDID; 800 nits is not a panel measurement. A protocol trace confirmed Mesa tagged vside’s child surface with BT.2020 primaries and PQ transfer. Both desktop captures of the affected frame were 8-bit sRGB, so their difference cannot establish a PQ rendering error. The HDR badge now reports both compositor values. With KDE overridden to 300 nits, mpv's native PQ presentation still appeared brighter in a matched screenshot. Its Wayland image description carried a 300-nit mastering peak and light-level metadata that vside lacked. vside now signals its rendered peak via `VK_EXT_hdr_metadata` on supported drivers. A Wayland protocol trace verified the initial 300-nit description and a staged change to 600 nits. The transform itself is unchanged. A later full-window comparison isolated the residual darkening to the client frame: its black shadows blended over the PQ child through the transparent parent. With compositor-drawn decorations, two full-preview gray patches matched mpv exactly (163 and 197 in the desktop capture, previously 109 and 132). Lamp and shadow samples in the original test shot also matched within two 8-bit capture codes. The video remains below the UI so popups keep their normal stacking. Compositors that decline server decorations use SDR until the toolkit can omit its interior shadow for these windows.
